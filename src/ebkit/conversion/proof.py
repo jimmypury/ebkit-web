@@ -1,0 +1,222 @@
+"""本地校订的可移植页面快照及导出。只保存几何信息，不信任客户端文件路径。"""
+from __future__ import annotations
+
+import json
+import re
+import tempfile
+from pathlib import Path
+
+import fitz
+
+from ebkit.infra.jsonio import atomic_write_text
+from .layout import _crop, page_layout
+from .formula import FormulaBook, public_formula
+from .layout_model import LayoutReader
+from .semantics import recover_semantics
+
+
+VISUAL = ('figure', 'table', 'formula')
+TYPES = (*VISUAL, 'heading', 'paragraph', 'caption', 'list', 'code', 'footnote', 'quote')
+
+
+def _normal(box, rect):
+    clip = fitz.Rect(box) & rect
+    if clip.is_empty or clip.is_infinite:
+        return [0, 0, 1000, 1000]
+    return [max(0, min(1000, round(v * 1000 / dim, 4)))
+            for v, dim in zip(clip, (rect.width, rect.height) * 2)]
+
+
+def _points(coords, rect):
+    return fitz.Rect(*(v * dim / 1000 for v, dim in zip(coords, (rect.width, rect.height) * 2))) & rect
+
+
+def snapshot(folder, page, blocks, *, source='pdf', warnings=()):
+    """将阅读顺序、原始区域、脚注与数学片段保存成可恢复的数据。"""
+    n = page.number + 1
+    rect = page.rect
+    items = []
+    inline = {}
+    for i, block in enumerate(blocks):
+        text = block.get('text', block.get('alt', ''))
+        inline_formulas = []
+        for marker, (tag, data) in sorted(block.get('scripts', {}).items()):
+            if marker not in text:
+                continue
+            if tag == 'math':
+                token = f'⟦公式{len(inline)+1}⟧'
+                spec = {'tag': tag, 'box': _normal(data['box'] * page.rotation_matrix, rect), 'em': data['em']}
+                record = {'token': token, 'box': spec['box']}
+                if data.get('formula'):
+                    record['formula'] = public_formula(data['formula'])
+                inline_formulas.append(record)
+            else:
+                label = '上标' if tag == 'sup' else '下标'
+                token = f'⟦{label}{len(inline)+1}·{data}⟧'
+                spec = {'tag': tag, 'value': data}
+            inline[token] = spec
+            text = text.replace(marker, token)
+        item = dict(id=f'p{n}-b{i+1}', kind=block['kind'], text=text,
+                    box=_normal(block['box'], rect), level=block.get('level', 2 if block['kind']=='heading' else 1),
+                    excluded=False, break_before=bool(block.get('new_paragraph')),
+                    source=block.get('source', source), confidence=block.get('confidence'))
+        if block.get('rows'):
+            item['rows'] = block['rows']
+        if block.get('formula'):
+            item['formula'] = public_formula(block['formula'])
+        if inline_formulas:
+            item['inline_formulas'] = inline_formulas
+        items.append(item)
+    data = dict(schema=1, page=n, blocks=items, inline=inline, warnings=list(warnings))
+    atomic_write_text(folder / f'{n}.json', json.dumps(data, ensure_ascii=False, allow_nan=False))
+    return data
+
+
+def recover_page(output, page, report, detector, temp):
+    """旧任务按需重建当前页，直接使用已产出 PDF 的文字层，不调用远程服务。"""
+    from .pipeline import _headings, _join_titles, _native, _render
+
+    n = page.number + 1
+    folder = output / 'semantic'
+    path = folder / f'{n}.json'
+    if path.is_file():
+        return json.loads(path.read_bytes())
+    raw = _join_titles(_native(page))
+    scan = (not raw or n in report.get('ocr_page_numbers', []) or
+            any(fitz.Rect(info['bbox']).get_area() >= .72 * page.rect.get_area() for info in page.get_image_info()))
+    scripts = {}
+    display = raw
+    if not scan and not any(re.search('[\ue000-\uf8ff]', t) for t, _, _ in raw):
+        display = _join_titles(_native(page, scripts))
+    predictions = detector.detect(page, _render)
+    blocks, _ = page_layout(page, display, _headings(raw), scripts, temp, n, scan, _render, raw,
+                            detections=predictions)
+    recover_semantics(blocks, toc=report['outline'], page_no=n, page_rect=page.rect)
+    return snapshot(folder, page, blocks, source='ocr' if scan else 'pdf', warnings=detector.warnings)
+
+
+def load_page(output: Path, n: int, image: bool):
+    from .pipeline import _render
+
+    with fitz.open(output / 'book.pdf') as book:
+        page = book[n-1]
+        if image:
+            return _render(page, 1750).tobytes('jpeg', jpg_quality=90)
+        report = json.loads((output / 'report.json').read_bytes())
+        with tempfile.TemporaryDirectory(dir=output) as tmp:
+            return recover_page(output, page, report, LayoutReader(report.get('layout_engine', 'auto'), []), Path(tmp))
+
+
+def extract_region(output, n, coords, mode):
+    """只在本地分析指定区域，不采用任务的模型路由，也不直接写入校订稿。"""
+    from .pipeline import LocalReader
+    from .reflow import join_text
+
+    with fitz.open(output / 'book.pdf') as book:
+        page = book[n-1]
+        clip = _points(coords, page.rect)
+        if min(clip.width, clip.height) < 1:
+            raise ValueError('区域过小')
+        if mode == 'pdf':
+            text = page.get_text('text', clip=clip * page.derotation_matrix, sort=True)
+            lines = text.splitlines()
+        else:
+            scale = min(6, 2000 / max(clip.width, clip.height))
+            pix = page.get_pixmap(clip=clip, matrix=fitz.Matrix(scale, scale), alpha=False,
+                                  colorspace=fitz.csRGB, annots=False)
+            rows = LocalReader()(pix.tobytes('png'), pix.width, pix.height)
+            lines = [row['text'] for row in rows]
+        text = ''
+        for line in lines:
+            text = join_text(text, line)
+        return {'text': text, 'mode': mode}
+
+
+def _restore(page, items, inline, temp):
+    """根据最终框坐标重新裁切。只有原始快照可以提供行内资源信息。"""
+    n = page.number + 1
+    blocks, texts = [], []
+    serial = 0
+    for j, item in enumerate(items):
+        if item['excluded']:
+            continue
+        box = _points(item['box'], page.rect)
+        kind, text = item['kind'], item['text']
+        block = dict(kind=kind, box=box, new_paragraph=item['break_before'], level=item['level'])
+        if kind in VISUAL:
+            if text:
+                block['alt'] = text
+            if kind == 'table' and item.get('rows'):
+                block['rows'] = item['rows']
+            else:
+                suffix = 'jpg' if kind == 'figure' else 'png'
+                image = temp / f'{n}-{j}.{suffix}'
+                _crop(page, box, image, graphic=kind == 'figure')
+                block.update(image=image, ratio=box.width / page.rect.width)
+                if kind == 'formula' and item.get('formula'):
+                    block['formula_edit'] = item['formula']
+        else:
+            scripts = {}
+            for token, meta in inline.items():
+                if token not in text:
+                    continue
+                marker = chr(0xe000 + serial)
+                serial += 1
+                text = text.replace(token, marker)
+                if meta['tag'] == 'math':
+                    clip = _points(meta['box'], page.rect)
+                    image = temp / f'inline-{n}-{serial}.png'
+                    scale = min(6, 1200 / max(clip.width, clip.height))
+                    page.get_pixmap(clip=clip, matrix=fitz.Matrix(scale, scale), annots=False).save(image)
+                    edit = next((v['formula'] for v in item.get('inline_formulas', [])
+                                 if v['token'] == token and v.get('formula')), {})
+                    scripts[marker] = ('math', {'image': image, 'em': meta['em'], 'formula_edit': edit})
+                else:
+                    scripts[marker] = (meta['tag'], meta['value'])
+            block.update(text=text, scripts=scripts)
+            texts.append(text)
+        blocks.append(block)
+    return {'text': '\n'.join(texts), 'blocks': blocks}
+
+
+def export_review(output: Path, target: Path, draft: dict, progress):
+    from .epub import write_epub
+    from .pipeline import _verify_epub, _verify_pdf
+
+    report = json.loads((output / 'report.json').read_bytes())
+    pages, warnings = [], []
+    formulas = FormulaBook()
+    detector = None
+    toc = draft['toc']
+    title, author = draft['title'], draft['author']
+    with fitz.open(output / 'book.pdf') as book, tempfile.TemporaryDirectory(dir=target) as tmp:
+        temp = Path(tmp)
+        total = book.page_count
+        for n, page in enumerate(book, 1):
+            progress(int(85 * (n - 1) / total), f'整理校订内容 {n} / {total}')
+            path = output / 'semantic' / f'{n}.json'
+            if not path.is_file() and detector is None:
+                detector = LayoutReader(report.get('layout_engine', 'auto'), warnings)
+            data = recover_page(output, page, report, detector, temp)
+            items = draft['changes'].get(str(n), data['blocks'])
+            record = _restore(page, items, data['inline'], temp)
+            formulas.process(record['blocks'], n,
+                             lambda: progress(int(85 * (n - 1) / total), f'回验公式 · 第 {n} 页'))
+            pages.append(record)
+        progress(86, '写入校订书签')
+        if book.get_toc() != toc:
+            book.set_toc(toc)
+        book.set_metadata({**(book.metadata or {}), 'title': title, 'author': author})
+        book.save(target / 'book.pdf', garbage=3, deflate=True)
+        progress(92, '生成校订版 EPUB')
+        lang = 'zh' if any(re.search('[\u4e00-\u9fff]', p['text']) for p in pages[:50]) else 'und'
+        write_epub(target / 'book.epub', title=title, author=author, pages=pages, toc=toc, language=lang)
+        formula_report = formulas.finish(target, warnings)
+        progress(98, '验证目录、页码和资源')
+        _verify_epub(target / 'book.epub', total, toc, formula_report['formula_summary']['mathml'])
+        _verify_pdf(target / 'book.pdf', total, toc, [])
+    summary = dict(revision=draft['revision'], title=title, author=author, pages=total, outline=toc,
+                   edited_pages=sorted(map(int, draft['changes'])), reviewed_pages=draft['reviewed_pages'],
+                   warnings=warnings, remote_calls=0, **formula_report,
+                   note='校订版 EPUB 采用校订正文和区域。PDF 保留原版面和文字层，仅修改书目信息及目录。')
+    atomic_write_text(target / 'report.json', json.dumps(summary, ensure_ascii=False, indent=2))

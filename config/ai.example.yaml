@@ -1,0 +1,44 @@
+# AI 接入示例配置。协议与 api_url 默认留空，必须显式选择后才会启用。
+# 用法：python3 entrypoints/ebook_metadata.py metadata --root ./pdfs --config config/ai.example.yaml
+ai:
+  enabled: true
+  allow_remote_images: true        # 远程端点发送页图的独立闸门（需求 13.3）
+
+  providers:
+    - name: vision_main
+      enabled: true
+      # 三选一：openai_chat | openai_responses | anthropic_messages
+      protocol: openai_chat
+      api_url: ""                  # 例：https://api.openai.com/v1
+      api_key_env: EBOOK_AI_API_KEY   # 只写环境变量名，不写密钥本身
+      model: ""                    # 例：gpt-4o-mini
+      custom_headers: {}           # 例：{"X-Title": "ebkit"}
+      extra_body: {}               # 网关特有参数
+      timeout_seconds: 60
+      max_retries: 2
+      backoff_seconds: [1, 4]
+      max_requests_per_minute: 20
+      prompt_version: "1"
+      structured_output: auto      # auto | native_json_schema | tool_call | prompt_fallback
+      max_output_tokens: 4096
+      temperature: 0
+      image:
+        format: png
+        grayscale: true
+        max_long_edge_px: 2000
+        render_dpi: 200
+        retry_dpi: 300
+        max_pixels_per_page: 25000000
+
+  # 任务路由：null 表示该任务不使用 AI
+  routes:
+    ocr_page: vision_main
+    page_classify: null
+    copyright_fields: vision_main
+    toc_extract: null
+    page_number_read: null         # 需要可信 bbox，默认不走 AI
+
+  budget:
+    max_calls_per_book: 20
+    max_calls_per_run: 200
+    max_tokens_per_book: 200000

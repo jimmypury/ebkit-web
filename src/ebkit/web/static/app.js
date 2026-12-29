@@ -1,0 +1,554 @@
+"use strict";
+
+const $ = selector => document.querySelector(selector);
+const element = (tag, className = "", text = "") => {
+  const node = document.createElement(tag);
+  node.className = className;
+  node.textContent = text;
+  return node;
+};
+
+function icon(name) {
+  const namespace = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(namespace, "svg");
+  const use = document.createElementNS(namespace, "use");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("aria-hidden", "true");
+  use.setAttribute("href", `#icon-${name}`);
+  svg.append(use);
+  return svg;
+}
+
+function message(node, text = "") {
+  node.hidden = !text;
+  node.textContent = text;
+}
+
+async function api(path, method = "GET", payload) {
+  const headers = method === "GET" ? {} : { "X-Ebkit": "1" };
+  if (method !== "GET" && settings) headers["X-Ebkit-Settings"] = settings.revision;
+  if (payload) headers["Content-Type"] = "application/json";
+  let response;
+  try {
+    response = await fetch(`/api/${path}`, {
+      method, headers, body: JSON.stringify(payload), cache: "no-store", mode: "same-origin",
+      redirect: "error", signal: AbortSignal.timeout(path.startsWith("test/") ? 120000 : 30000),
+    });
+  } catch {
+    throw new Error("无法连接服务或请求超时，请稍后重试。");
+  }
+  const result = await response.json().catch(() => null);
+  if (!response.ok || !result) throw new Error(result?.detail || `服务返回异常（HTTP ${response.status}）`);
+  return result;
+}
+
+// Model secrets are write-only. Rebuild each form from the public settings on open.
+const settingsDialog = $("#settings");
+const settingsError = $("#settings-error");
+const drop = $("#drop");
+const roles = {
+  vision: ["识图模型", "发送缺少可用文字的书页图片，每页最多调用一次。长篇扫描书的费用可能较高。测试使用合成图片。"],
+  decision: ["决策模型", "发送候选标题和页码，筛选章节并确定层级。每本书最多调用一次。测试使用示例标题。"],
+};
+const layoutModels = { "pp-doclayout-v3": "PP-DocLayoutV3", "doclayout-yolo": "DocLayout-YOLO" };
+const layoutName = engine => engine === "rules" ? "本地规则" : layoutModels[engine] || engine;
+const layoutSelect = $("#layout-engine");
+let settings;
+
+function showMode(data) {
+  settings = data;
+  message($("#layout-mode"), data.layout?.active ? `版面 · ${layoutName(data.layout.active)}` : "");
+  const mode = $("#mode");
+  const external = data.vision.enabled || data.decision.enabled;
+  const missing = !data.vision.enabled && !data.local_ocr;
+  const recognition = data.vision.enabled ? "识图模型" : missing ? "本地 OCR 不可用" : "本地 OCR";
+  mode.className = missing ? "warn" : "ready";
+  mode.textContent = recognition + (data.decision.enabled ? " + 决策模型" : "");
+  const notes = [];
+  if (missing) notes.push("未检测到本地中英文 OCR，请在转换扫描件前配置识图模型。");
+  if (external) {
+    const content = [data.vision.enabled && "书页图片", data.decision.enabled && "候选标题与页码"];
+    notes.push(`将向已启用的模型发送${content.filter(Boolean).join("、")}，可能产生费用。`);
+  }
+  message($("#model-notice"), notes.join(""));
+  drop.disabled = false;
+}
+
+async function loadSettings() {
+  $("#open-settings").disabled = true;
+  drop.disabled = true;
+  try {
+    showMode(await api("settings"));
+  } catch (error) {
+    $("#mode").className = "warn";
+    $("#mode").textContent = "设置读取失败";
+    message($("#model-notice"), `${error.message} 点击“模型设置”重新读取，确认发送范围后即可上传。`);
+  } finally {
+    $("#open-settings").disabled = false;
+  }
+}
+
+function renderLayout(layout) {
+  $("#layout").hidden = !layout;
+  if (!layout) return;
+  const models = Object.keys(layoutModels);
+  const installed = models.filter(id => layout.installed.includes(id));
+  const automatic = layout.engine === "auto" ? layout.active : installed[0] || "rules";
+  layoutSelect.replaceChildren(new Option(`自动（${layoutName(automatic)}）`, "auto"));
+  for (const id of models) {
+    const available = installed.includes(id);
+    const option = new Option(layoutName(id) + (available ? "" : "（未安装）"), id);
+    option.disabled = !available;
+    layoutSelect.add(option);
+  }
+  layoutSelect.add(new Option(layoutName("rules"), "rules"));
+  layoutSelect.value = layout.engine;
+  $("#layout-installed").textContent = installed.length ? `已安装 ${installed.map(layoutName).join("、")}`
+    : "尚未安装版面模型。可在本机运行以下命令，安装后刷新页面。";
+  $("#layout-install").hidden = installed.length > 0;
+}
+layoutSelect.addEventListener("change", () => message(settingsError));
+
+function modelPayload(role) {
+  const fields = document.getElementById(role).elements;
+  const config = {
+    enabled: fields.enabled.checked,
+    api_url: fields.api_url.value.trim(),
+    model: fields.model.value.trim(),
+  };
+  if (fields.clear_key.checked) config.clear_key = true;
+  else if (fields.api_key.value.trim()) config.api_key = fields.api_key.value.trim();
+  return config;
+}
+
+function renderModel(role) {
+  const group = $("#model-fields").content.firstElementChild.cloneNode(true);
+  const [name, description] = roles[role];
+  const saved = settings[role];
+  const fields = group.elements;
+  const test = group.querySelector(".test");
+  const result = group.querySelector(".test-result");
+  group.id = role;
+  group.setAttribute("aria-label", name);
+  group.querySelector("h3").textContent = name;
+  group.querySelector(".model-info").textContent = description;
+  fields.enabled.checked = saved.enabled;
+  fields.api_url.value = saved.api_url;
+  fields.model.value = saved.model;
+  group.querySelector(".clear").hidden = !saved.key_set;
+  function updateKeyHint() {
+    fields.api_key.disabled = fields.clear_key.checked;
+    if (fields.clear_key.checked) fields.api_key.value = "";
+    const changed = fields.api_url.value.trim() !== saved.api_url;
+    fields.api_key.placeholder = !saved.key_set ? "输入密钥" : fields.clear_key.checked ? "保存后清除"
+      : changed ? "地址已修改，请重新填写密钥" : "已保存，留空保留";
+  }
+  updateKeyHint();
+  group.addEventListener("input", () => {
+    result.textContent = "";
+    message(settingsError);
+    updateKeyHint();
+  });
+  test.addEventListener("click", async () => {
+    if (!fields.api_url.reportValidity()) return;
+    const config = modelPayload(role);
+    group.disabled = true;
+    $("#save").disabled = true;
+    test.textContent = "正在测试…";
+    result.textContent = "";
+    try {
+      const outcome = await api(`test/${role}`, "POST", config);
+      result.className = `test-result ${outcome.ok ? "success" : "error"}`;
+      result.textContent = outcome.message;
+    } catch (error) {
+      result.className = "test-result error";
+      result.textContent = error.message;
+    } finally {
+      group.disabled = false;
+      test.textContent = "测试连接";
+      if (group.isConnected) $("#save").disabled = Boolean($("#models fieldset:disabled"));
+    }
+  });
+  return group;
+}
+
+$("#open-settings").addEventListener("click", async () => {
+  if (!settings) await loadSettings();
+  if (!settings) return;
+  renderLayout(settings.layout);
+  $("#local-mode").textContent = settings.local_ocr ? "未启用远程识图时，默认使用本地中英文 OCR。"
+    : "本地中英文 OCR 不可用。转换扫描件前，请先启用识图模型。";
+  $("#models").replaceChildren(...Object.keys(roles).map(renderModel));
+  message(settingsError);
+  $("#save").disabled = false;
+  settingsDialog.showModal();
+  $(".dialog-content").scrollTop = 0;
+});
+settingsDialog.querySelectorAll("[data-close]").forEach(button => {
+  button.addEventListener("click", () => settingsDialog.close());
+});
+settingsDialog.addEventListener("close", () => $("#models").replaceChildren());
+window.addEventListener("pagehide", () => {
+  if (settingsDialog.open) settingsDialog.close();
+  $("#models").replaceChildren();
+});
+settingsDialog.addEventListener("cancel", event => {
+  if ($("#save").getAttribute("aria-busy") === "true") event.preventDefault();
+});
+$("#settings-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const save = $("#save");
+  if (save.disabled) return;
+  const body = { vision: modelPayload("vision"), decision: modelPayload("decision") };
+  // A previously selected model may have been removed since the last save.
+  if (settings.layout && layoutSelect.selectedOptions[0]?.disabled === false) {
+    body.layout = { engine: layoutSelect.value };
+  }
+  const controls = settingsDialog.querySelectorAll("button, fieldset");
+  controls.forEach(control => { control.disabled = true; });
+  save.setAttribute("aria-busy", "true");
+  save.textContent = "正在保存…";
+  message(settingsError);
+  try {
+    showMode(await api("settings", "PUT", body));
+    settingsDialog.close();
+    $("#updates").textContent = "模型设置已保存";
+  } catch (error) {
+    message(settingsError, error.message);
+  } finally {
+    controls.forEach(control => { control.disabled = false; });
+    save.removeAttribute("aria-busy");
+    save.textContent = "保存设置";
+  }
+});
+
+// Browser-side uploads and server-side conversion jobs share one task list.
+const labels = {
+  waiting: "等待上传", uploading: "正在上传", queued: "排队中", running: "转换中",
+  done: "已完成", failed: "失败", cancelled: "已取消",
+};
+const active = job => ["waiting", "uploading", "queued", "running"].includes(job.status);
+const pathFor = job => `jobs/${encodeURIComponent(job.id)}`;
+const uploads = [];
+const pending = new Set();
+const filter = $("#filter");
+const list = $("#jobs");
+const jobsError = $("#jobs-error");
+const dateFormat = new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" });
+let jobs = [];
+let loaded = false;
+let version = 0;
+let timer;
+let polling = false;
+
+function describe(job) {
+  const parts = [];
+  if (job.created_at) parts.push(dateFormat.format(new Date(job.created_at)));
+  if (active(job)) {
+    if (job.stage) parts.push(job.stage);
+    if (job.progress != null) parts.push(`${job.progress}%`);
+  }
+  const report = job.report;
+  if (report) {
+    const pages = report.text_pages == null ? `${report.pages} 页` : `有文字 ${report.text_pages} / ${report.pages} 页`;
+    const source = report.outline_source ? `（${report.outline_source}）` : "";
+    parts.push(pages, `OCR ${report.ocr_pages} 页`, `${report.bookmarks} 个书签${source}`);
+    if (report.layout_engine) {
+      const count = report.layout_engine !== "rules" && report.layout_model_pages != null
+        ? ` ${report.layout_model_pages} 页` : "";
+      parts.push(`版面 ${layoutName(report.layout_engine)}${count}`);
+    }
+    const layout = report.epub_layout;
+    if (layout && (layout.figure || layout.table || layout.formula || layout.inline_math)) {
+      parts.push(`EPUB 插图 ${layout.figure}、表格 ${layout.table}、公式 ${layout.formula + layout.inline_math}`);
+    }
+    if (report.formula_summary?.total) {
+      const summary = report.formula_summary;
+      parts.push(`MathML ${summary.mathml}/${summary.total}，待核对 ${summary.review_pages.length} 页`);
+    }
+    if (report.vision_calls || report.decision_calls) {
+      parts.push(`识图 ${report.vision_calls} 次`, `决策 ${report.decision_calls} 次`);
+    }
+  }
+  return parts.join(" · ");
+}
+
+function renderJob(job) {
+  const row = element("li");
+  const book = element("span", "book");
+  book.append(icon("book"));
+  const body = element("div");
+  const title = element("div", "job-title");
+  title.append(element("strong", "", job.name), element("span", `status ${job.status}`, labels[job.status]));
+  if (job.report?.text_pages === 0) title.append(element("strong", "caution", "无可复制文字"));
+  body.append(title, element("div", "meta", describe(job)));
+  if (job.error) body.append(element("p", "error", job.error));
+  if (active(job) && job.progress != null) {
+    const progress = element("progress");
+    progress.max = 100;
+    progress.value = job.progress;
+    progress.setAttribute("aria-label", `${job.name} ${labels[job.status]}`);
+    body.append(progress);
+  }
+  const actions = element("div", "actions");
+  function action(label, handler, remove = false) {
+    const button = element("button", "btn", label);
+    button.disabled = pending.has(job.id);
+    if (remove) {
+      button.classList.add("plain", "square");
+      button.title = label;
+      button.setAttribute("aria-label", `${label} ${job.name}`);
+      button.replaceChildren(icon("trash"));
+    }
+    button.addEventListener("click", handler);
+    actions.append(button);
+  }
+  if (job.status === "done") {
+    const proof = element("a", "btn proof-link", "校订");
+    const firstReview = job.report?.formula_summary?.review_pages?.[0];
+    proof.href = `/proof/${encodeURIComponent(job.id)}` + (firstReview ? `?page=${firstReview}` : '');
+    proof.setAttribute("aria-label", `校订 ${job.name}`);
+    actions.append(proof);
+    const choices = [["pdf", "PDF"], ["epub", "EPUB"], ["report", "报告"]];
+    if (job.report?.formula_summary?.total) choices.push(["formulas", "公式包"]);
+    for (const [type, label] of choices) {
+      const link = element("a", "btn", label);
+      link.href = `/api/${pathFor(job)}/download/${type}`;
+      link.download = "";
+      link.setAttribute("aria-label", `下载 ${label} · ${job.name}`);
+      link.prepend(icon("download"));
+      actions.append(link);
+    }
+    action("本地重排", () => changeJob(job, "reflow"));
+    actions.lastElementChild.title = "按当前版面设置从现有 PDF 生成新任务，保留原结果，不调用远程模型";
+  }
+  if (job.local) {
+    if (job.status === "failed" && job.file) action("重试", () => {
+      job.revision = settings.revision;
+      job.status = "waiting";
+      job.error = null;
+      job.progress = null;
+      filter.value = "all";
+      renderJobs();
+      uploadNext();
+    });
+    if (job.status === "uploading" && job.progress === 100) {
+      actions.append(element("span", "meta", "等待服务器确认"));
+    } else action(active(job) ? "取消" : "移除", () => {
+      uploads.splice(uploads.indexOf(job), 1);
+      job.request?.abort();
+      renderJobs();
+    }, !active(job));
+  } else if (active(job)) {
+    action("取消", () => changeJob(job, "cancel"));
+  } else {
+    if (job.status !== "done") action("重试", () => changeJob(job, "retry"));
+    action("删除", () => confirmDelete(job), true);
+  }
+  row.append(book, body, actions);
+  const warnings = job.report?.warnings || [];
+  if (warnings.length) {
+    const details = element("details");
+    details.open = warnings.length === 1;
+    const summary = element("summary", "", `${warnings.length} 条警告`);
+    summary.prepend(icon("warning"));
+    details.append(summary, ...warnings.map(text => element("p", "", text)));
+    row.append(details);
+  }
+  return row;
+}
+
+function renderJobs() {
+  const all = [...uploads, ...jobs];
+  message($("#count"), loaded || all.length ? String(all.length) : "");
+  const visible = all.filter(job => filter.value === "all" ||
+    (filter.value === "active" ? active(job) : job.status === filter.value));
+  const empty = $("#empty");
+  empty.hidden = visible.length > 0;
+  if (!visible.length) {
+    $("#empty strong").textContent = !loaded ? (jobsError.hidden ? "正在加载任务…" : "暂时无法读取任务")
+      : all.length ? "没有符合条件的任务" : "还没有转换任务";
+    $("#empty p").textContent = !loaded ? "" : all.length ? "切换状态筛选，查看其他任务。" : "上传书籍后，可在这里查看进度和下载文件。";
+  }
+  // Preserve open warnings, text selection and keyboard focus during polling.
+  const rows = new Map(Array.from(list.children, row => [row.dataset.key, row]));
+  visible.forEach((job, index) => {
+    const key = `${job.local ? "file" : "job"}-${job.id}`;
+    const old = rows.get(key);
+    rows.delete(key);
+    const signature = JSON.stringify(job, (key, value) => key === "request" || key === "file" ? undefined : value)
+      + pending.has(job.id);
+    let row = old;
+    if (!old || signature !== old.signature) {
+      row = renderJob(job);
+      row.dataset.key = key;
+      row.signature = signature;
+      const warnings = old?.querySelector("details");
+      if (warnings && row.querySelector("details")) row.querySelector("details").open = warnings.open;
+      const focused = old?.contains(document.activeElement);
+      old?.replaceWith(row);
+      if (focused) (row.querySelector("button:not(:disabled), a") || filter).focus({ preventScroll: true });
+    }
+    if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+  });
+  rows.forEach(row => row.remove());
+}
+
+async function refresh(manual = false) {
+  if (polling) return;
+  clearTimeout(timer);
+  polling = true;
+  const snapshot = version;
+  if (manual) $("#refresh").classList.add("busy");
+  try {
+    const data = await api("jobs");
+    if (snapshot === version) {
+      const previous = new Map(jobs.map(job => [job.id, job.status]));
+      jobs = data.jobs;
+      loaded = true;
+      if (manual || jobsError.dataset.retry) message(jobsError);
+      delete jobsError.dataset.retry;
+      const changed = jobs.filter(job => previous.has(job.id) && previous.get(job.id) !== job.status);
+      if (changed.length) $("#updates").textContent = changed.map(job => `${job.name} ${labels[job.status]}`).join("，");
+    }
+  } catch (error) {
+    message(jobsError, `任务列表更新失败。${error.message}`);
+    jobsError.dataset.retry = "true";
+  } finally {
+    polling = false;
+    $("#refresh").classList.remove("busy");
+    renderJobs();
+    timer = setTimeout(refresh, jobs.some(active) && !document.hidden ? 1800 : 12000);
+  }
+}
+
+function acceptJob(job) {
+  version++;
+  jobs = [job, ...jobs.filter(other => other.id !== job.id)];
+  $("#updates").textContent = `${job.name} ${labels[job.status]}`;
+  refresh();
+}
+
+async function changeJob(job, action) {
+  if (pending.has(job.id)) return;
+  pending.add(job.id);
+  message(jobsError);
+  renderJobs();
+  try {
+    if (action === "delete") {
+      await api(pathFor(job), "DELETE");
+      version++;
+      jobs = jobs.filter(other => other.id !== job.id);
+      $("#updates").textContent = `已删除 ${job.name}`;
+    } else {
+      acceptJob(await api(`${pathFor(job)}/${action}`, "POST"));
+      if (action === "retry" || action === "reflow") filter.value = "all";
+    }
+  } catch (error) {
+    message(jobsError, `${job.name} 操作失败。${error.message}`);
+  } finally {
+    pending.delete(job.id);
+    renderJobs();
+  }
+}
+
+const deletion = $("#confirm-delete");
+$("#keep").addEventListener("click", () => deletion.close());
+function confirmDelete(job) {
+  $("#delete-message").textContent = `将永久删除「${job.name}」的上传副本、转换结果、校订草稿和所有导出版本。此操作无法撤销。`;
+  $("#remove").onclick = () => {
+    deletion.close();
+    changeJob(job, "delete");
+  };
+  deletion.showModal();
+}
+
+// Keep exactly one multipart request in flight, even if another batch is dropped.
+let nextId = 0;
+function enqueue(files) {
+  if (!files.length || drop.disabled || document.querySelector("dialog[open]")) return;
+  let invalid = 0;
+  for (const file of files) {
+    const error = !/\.(pdf|zip)$/i.test(file.name) ? "仅支持 PDF 或图片 ZIP。"
+      : !file.size ? "文件为空，请重新选择。" : file.size > 512 * 1024 * 1024 ? "文件超过 512 MiB，请缩小后重新上传。" : null;
+    if (error) invalid++;
+    const token = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
+    uploads.push({ id: ++nextId, token, revision: settings.revision, local: true, name: file.name, file: error ? null : file,
+      status: error ? "failed" : "waiting", error });
+  }
+  $("#updates").textContent = `已选择 ${files.length} 个文件。` + (invalid ? `${invalid} 个文件无法上传，请查看任务列表。` : "");
+  filter.value = "all";
+  renderJobs();
+  uploadNext();
+}
+
+function uploadNext() {
+  if (uploads.some(item => item.status === "uploading")) return;
+  const job = uploads.find(item => item.status === "waiting");
+  if (!job) return;
+  job.status = "uploading";
+  job.progress = 0;
+  renderJobs();
+  const data = new FormData();
+  data.append("file", job.file);
+  const request = new XMLHttpRequest();
+  job.request = request;
+  request.open("POST", "/api/jobs");
+  request.setRequestHeader("X-Ebkit", "1");
+  request.setRequestHeader("X-Ebkit-Settings", job.revision);
+  request.setRequestHeader("X-Ebkit-Upload", job.token);
+  request.responseType = "json";
+  request.upload.onprogress = event => {
+    if (!event.lengthComputable) return;
+    const percent = Math.floor(100 * event.loaded / event.total);
+    if (job.progress !== percent) {
+      job.progress = percent;
+      renderJobs();
+    }
+  };
+  request.onloadend = () => {
+    delete job.request;
+    if (uploads.includes(job)) {
+      if (request.status >= 200 && request.status < 300 && request.response?.id != null) {
+        uploads.splice(uploads.indexOf(job), 1);
+        acceptJob(request.response);
+      } else {
+        job.status = "failed";
+        job.error = request.response?.detail || "未收到上传确认，请先刷新任务列表，避免重复提交。";
+        $("#updates").textContent = `${job.name} ${job.error}`;
+      }
+    }
+    renderJobs();
+    uploadNext();
+  };
+  request.send(data);
+}
+
+const files = $("#files");
+drop.addEventListener("click", () => files.click());
+files.addEventListener("change", () => {
+  enqueue(files.files);
+  files.value = "";
+});
+function dragState(inside) {
+  drop.classList.toggle("drag", inside);
+  $("#drop-title").textContent = inside ? "松开即可上传" : "拖放文件到这里";
+}
+document.addEventListener("dragover", event => {
+  if (!event.dataTransfer.types.includes("Files")) return;
+  event.preventDefault();
+  const inside = drop.contains(event.target) && !drop.disabled;
+  event.dataTransfer.dropEffect = inside ? "copy" : "none";
+  dragState(inside);
+});
+drop.addEventListener("dragleave", () => dragState(false));
+document.addEventListener("drop", event => {
+  event.preventDefault();
+  dragState(false);
+  if (drop.contains(event.target)) enqueue(event.dataTransfer.files);
+});
+filter.addEventListener("change", renderJobs);
+$("#refresh").addEventListener("click", () => refresh(true));
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+loadSettings();
+refresh();

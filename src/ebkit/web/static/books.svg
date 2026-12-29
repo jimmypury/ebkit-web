@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 500 300" fill="none">
+  <defs>
+    <linearGradient id="left" x2="1" y2="0.2">
+      <stop stop-color="#fff9e4"/><stop offset=".6" stop-color="#fffef8"/><stop offset="1" stop-color="#eadfc4"/>
+    </linearGradient>
+    <linearGradient id="right" x2="1" y2="0">
+      <stop stop-color="#ebe7d2"/><stop offset=".3" stop-color="#fffef7"/><stop offset="1" stop-color="#fff8df"/>
+    </linearGradient>
+    <pattern id="hatching" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(32)">
+      <path d="M0 0V4" stroke="#154c46" stroke-width="1.2"/>
+    </pattern>
+    <path id="star" d="M0-13C1-4 3-2 11 0 3 1 1 4 0 13-2 4-3 2-11 0-3-2-2-4 0-13Z"/>
+  </defs>
+  <ellipse cx="258" cy="252" rx="172" ry="18" fill="#c5e2d5"/>
+  <ellipse cx="231" cy="256" rx="112" ry="10" fill="#aacfc1"/>
+  <path d="M28 168C14 99 151-11 190 33c29 31-49 51-33 12 13-33 70-43 99-34M390 238c26-5 107-42 81-90-12-22-41-15-35 2 8 21 56-7 49-51" stroke="#82b4a1" stroke-width="1.8" stroke-linecap="round" stroke-dasharray="3 7"/>
+  <g fill="#e98942">
+    <use href="#star" transform="translate(54 92) scale(1.1)"/><use href="#star" transform="translate(402 52) scale(1.4)"/>
+    <use href="#star" transform="translate(228 37) scale(.75)"/><circle cx="428" cy="49" r="3"/><circle cx="49" cy="197" r="3"/>
+  </g>
+  <g fill="#378771"><use href="#star" transform="translate(72 209) scale(.65)"/><use href="#star" transform="translate(387 26) scale(.5)"/><circle cx="218" cy="53" r="2.4"/></g>
+  <g stroke="#1b584d" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.1">
+    <!-- Botanical sprigs behind the stack -->
+    <path d="M384 194Q434 162 439 96m-39 84q27-21 56-21M110 208q-25-40-54-60"/>
+    <path d="M424 148q-30-21-23-59 25 17 23 59Zm8-21q-3-46 37-63-3 38-37 63Zm-17 42q33-32 59-14-26 23-59 14Z" fill="#58a68a"/>
+    <path d="M435 120q15-31 27-47m-40 69-17-44m18 68 43-10" stroke-width="1.4"/>
+    <path d="M90 179q-6-42-46-46 5 35 46 46Zm14 19q-29-25-54-21 24 28 54 21Z" fill="#99c8a4"/>
+    <path d="M87 176q-19-26-37-36m52 56-44-16" stroke-width="1.4"/>
+    <!-- Clothbound volume -->
+    <path fill="#267762" d="m100 191 169-41 137 31q6 1 2 7-12 14 1 31 3 5-4 7l-150 46q-8 3-16 1L100 236c-17-4-18-41 0-45Z"/>
+    <path fill="#f7e8c9" d="m246 232 160-45q-9 14 1 32l-159 48Z"/>
+    <path d="m248 241 152-45m-153 49 99-29m-98 44 156-47m-77 16 73-22" stroke="#b79f73" stroke-width="1.3"/>
+    <path fill="#15584d" d="M100 191c-17 4-17 41 0 45l143 38c11-4 8-39 0-45Z"/>
+    <path d="M111 195c-11 1-14 35-3 42m10-40c-11 1-14 35-3 42m115-12c-7 4-6 36 1 42m-9-44c-7 4-6 36 1 42" stroke="#efc277" stroke-width="2.3"/>
+    <path d="m137 224 21 6m22 6 23 6" stroke="#efc277"/>
+    <use href="#star" transform="translate(169 233) scale(.65)" fill="#ffcf7b" stroke="none"/>
+    <!-- Orange linen volume -->
+    <path fill="#f39052" d="m123 160 115-39 148 26c14 2 16 36 5 40l-142 47-129-37q-6-2-3-7 9-18 2-24-5-6 4-6Z"/>
+    <path fill="#fff0cc" d="m120 165 129 34q-8 8-3 29l-126-36q7-17 0-27Z"/>
+    <path d="m125 171 118 32m-120-14 121 34m-119-44 61 17m11 6 46 13" stroke="#bb996e" stroke-width="1.3"/>
+    <path fill="#d26938" d="m249 199 140-51c9 8 11 34 2 39l-142 47c-9-1-10-30 0-35Z"/>
+    <path d="M262 197q-9 16-1 31m8-34q-9 16-1 31m103-66q9 6 7 29" stroke="#ffe0a1" stroke-width="2"/>
+    <path fill="url(#hatching)" stroke="none" d="m249 194 141-46q9 7 6 21l-59 13-69 37q-21 13-26-3Z"/>
+    <!-- Open book and page edges -->
+    <path fill="#29846d" stroke-width="3" d="M65 91q87-37 154 6 53-48 148-36l45 102q-76 2-137 43c-6 17-27 16-35 6q-76-27-140-19Z"/>
+    <path fill="#efdcb6" d="M74 89q60-24 145 5 63-52 148-37l37 102q-79-1-139 43-7 7-20 2-74-37-141-16Z"/>
+    <path fill="#fff7de" d="M82 82q59-27 137 12 72-54 142-38l39 97q-84-6-145 49-78-42-146-19Z"/>
+    <path d="M112 178q68-24 141 24m9-5q49-42 130-46m-97 29q32-19 83-22m-224 19q47-1 80 19" stroke="#b69d73" stroke-width="1.3"/>
+    <path fill="url(#left)" d="M82 68c51-20 98-28 137 23l35 110c-44-44-92-51-140-30Z"/>
+    <path fill="url(#right)" d="M219 91c29-48 86-66 134-52l37 105c-51-13-108 12-136 57Z"/>
+    <path d="M87 69q26-7 36-10M346 43q-31-8-65 4" stroke="#e7dabc" stroke-width="1.5"/>
+    <!-- Letterpress lines and ornament -->
+    <g stroke="#8da497" stroke-width="2.4">
+      <path d="M116 83q42-16 80 9m-77 0q41-15 80 9m-77 0q43-14 80 9m-75 7q43-15 80 10m-77-1q43-15 80 10m-77-1q24-8 51-1"/>
+      <path d="M260 124q30-35 84-34m-81 43q30-35 84-34m-81 43q30-35 84-34m-81 43q20-23 48-30"/>
+    </g>
+    <path d="M264 93q27-24 62-26m-49 26q21-14 41-16" stroke="#41806e" stroke-width="3"/>
+    <path d="M294 58h4m-2-3v6" stroke="#d98141"/>
+    <path fill="#ff9955" d="M151 161q15-2 24 1c-13 10 1 36-15 55l-8-14-17 6c17-16 3-37 16-48Z"/>
+    <path d="M153 165q-5 5-6 18" stroke="#ffd39b"/>
+  </g>
+</svg>

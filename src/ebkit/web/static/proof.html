@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#fafaf6">
+  <title>书页校订 · ebkit</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/proof.css">
+  <script defer src="/static/proof.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="left" viewBox="0 0 24 24"><path d="m15 5-7 7 7 7"/></symbol>
+    <symbol id="right" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="up" viewBox="0 0 24 24"><path d="M12 20V4m-6 6 6-6 6 6"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="M12 4v16m-6-6 6 6 6-6"/></symbol>
+    <symbol id="book" viewBox="0 0 24 24"><path d="M6 21h13V3H6a2 2 0 0 0-2 2v14a2 2 0 0 1 2-2h13M10 3v8l2.5-2 2.5 2V3"/></symbol>
+    <symbol id="out" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></symbol>
+    <symbol id="undo-icon" viewBox="0 0 24 24"><path d="m9 4-6 6 6 6M3 10h12a6 6 0 0 1 0 12h-3"/></symbol>
+    <symbol id="reset-icon" viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
+    <symbol id="crop" viewBox="0 0 24 24"><path d="M3 9V4h5m8 0h5v5M3 15v5h5m8 0h5v-5M8 12h8m-4-4v8"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="trash" viewBox="0 0 24 24"><path d="M3 6h18m-16 0 1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M9 6V3h6v3m-5 4v7m4-7v7"/></symbol>
+  </svg>
+  <header class="topbar">
+    <div class="identity">
+      <a href="/" class="home" aria-label="返回工作台" title="返回工作台">
+        <svg class="icon" aria-hidden="true"><use href="#left"/></svg>
+        <svg width="32" height="30" viewBox="0 0 44 40" aria-hidden="true" fill="currentColor">
+          <path d="M2 9.8 19.8 16v21L3.3 31.1A2 2 0 0 1 2 29.2zM42 9.8 24.2 16v21l16.5-5.9a2 2 0 0 0 1.3-1.9z"/>
+          <path fill="#399b82" d="M6 3q11 .4 14 10L6 8zm32 0q-11 .4-14 10l14-5z"/><path fill="#ffab5b" d="M30 14 36 12v12l-3-1-3 3z"/>
+        </svg><span>工作台</span>
+      </a>
+      <div class="book-title"><h1 id="title">书页校订</h1><span id="state" role="status">正在读取…</span></div>
+    </div>
+    <form id="pager" class="tools" aria-label="切换书页">
+      <button type="button" class="btn square" id="prev" aria-label="上一页" title="上一页" disabled><svg class="icon" aria-hidden="true"><use href="#left"/></svg></button>
+      <input id="page" type="number" aria-label="跳转页码" min="1" required inputmode="numeric" enterkeyhint="go" disabled>
+      <span id="total">/ —</span>
+      <button type="button" class="btn square" id="next" aria-label="下一页" title="下一页" disabled><svg class="icon" aria-hidden="true"><use href="#right"/></svg></button>
+    </form>
+    <div class="tools commands">
+      <button class="btn plain" id="metadata" disabled><svg class="icon" aria-hidden="true"><use href="#book"/></svg>书目<span>与目录</span></button>
+      <button class="btn" id="save" title="保存校订 (Ctrl / ⌘ + S)" disabled>保存</button>
+      <button class="btn primary" id="export" disabled><svg class="icon" aria-hidden="true"><use href="#out"/></svg>导出</button>
+    </div>
+    <label class="check review"><input id="reviewed" type="checkbox" disabled>本页已校订</label>
+  </header>
+  <div id="error" role="alert" hidden><span></span><button class="btn" id="retry">重试</button></div>
+  <nav id="views" aria-label="校订视图">
+    <button class="btn plain" id="original" aria-pressed="false">原页</button>
+    <button class="btn plain" id="editing" aria-pressed="true">校订</button>
+  </nav>
+  <main id="desk" data-view="editing" inert>
+    <section id="viewer" class="panel" aria-labelledby="scan-title">
+      <div class="toolbar">
+        <h2 id="scan-title">原页</h2>
+        <label class="check"><input type="checkbox" id="boxes" checked>识别框</label>
+        <div class="tools zoom">
+          <button class="btn plain square" id="smaller" title="缩小" aria-label="缩小"><svg class="icon" aria-hidden="true"><use href="#minus"/></svg></button>
+          <button class="btn plain" id="fit" title="恢复整页显示">100%</button>
+          <button class="btn plain square" id="larger" title="放大" aria-label="放大"><svg class="icon" aria-hidden="true"><use href="#plus"/></svg></button>
+        </div>
+        <button class="btn" id="draw" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#crop"/></svg>画框</button>
+      </div>
+      <div id="viewport" tabindex="0" aria-label="原页图像与识别框">
+        <div id="paper" hidden><img id="scan" alt="" draggable="false"><div id="regions"></div></div>
+        <div id="image-state" class="placeholder"><span>正在载入原页…</span><button id="reload-image" class="btn" hidden>重新载入</button></div>
+      </div>
+      <div id="legend" class="strip"><span class="body-color">正文</span><span class="heading-color">标题</span><span class="figure-color">图表与公式</span><span class="omit-color">已排除</span></div>
+      <div id="draw-help" class="strip" hidden><label>拖动画框添加 <select id="draw-kind"><option value="figure">插图</option><option value="table">表格</option><option value="formula">公式</option></select></label><button class="btn plain" id="cancel-draw">取消画框</button></div>
+    </section>
+    <section id="editor" class="panel" aria-labelledby="edit-title">
+      <div class="toolbar">
+        <h2 id="edit-title">阅读顺序 <span class="status" id="block-count">0</span></h2>
+        <button class="btn plain" id="undo" disabled><svg class="icon" aria-hidden="true"><use href="#undo-icon"/></svg>撤销</button>
+        <button class="btn plain" id="reset"><svg class="icon" aria-hidden="true"><use href="#reset-icon"/></svg>恢复本页</button>
+        <button class="btn" id="add"><svg class="icon" aria-hidden="true"><use href="#plus"/></svg>添加段落</button>
+      </div>
+      <div id="blocks" aria-label="按阅读顺序编辑内容"></div>
+      <div class="strip" id="selection"></div>
+    </section>
+    <div class="placeholder" id="loading" role="status"><span class="spinner"></span><strong>正在读取书页…</strong><span>首次打开可能需要几秒钟</span></div>
+  </main>
+  <footer>
+    <div class="tools"><span id="summary"></span><button id="next-pending" class="btn plain" disabled>下一待校页<svg class="icon" aria-hidden="true"><use href="#right"/></svg></button></div>
+    <span>文字和区域校订用于 EPUB，PDF 仅更新书签与书目。</span>
+  </footer>
+  <dialog id="book-dialog" aria-labelledby="book-title">
+    <form id="book-form" autocomplete="off">
+      <div class="bar dialog-head"><h2 id="book-title">书目与目录</h2><button class="btn square plain" type="button" data-close aria-label="关闭书目与目录"><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button></div>
+      <div class="dialog-content">
+        <div class="book-fields"><label>书名<input id="book-name" maxlength="500" required></label><label>作者<input id="author" maxlength="500"></label></div>
+        <div class="bar toc-head"><h3>目录书签</h3><button type="button" class="btn" id="add-entry">添加书签</button></div>
+        <p class="hint">按阅读顺序填写层级、标题和原页页码。</p>
+        <div id="toc"></div>
+      </div>
+      <div class="dialog-foot"><p id="toc-error" class="error" role="alert" hidden></p><div class="tools"><button type="button" data-close class="btn">取消</button><button class="btn primary">应用修改</button></div></div>
+    </form>
+  </dialog>
+  <dialog id="extract-dialog" aria-labelledby="extract-title">
+    <div class="bar dialog-head"><h2 id="extract-title">提取框内文字</h2><button class="btn square plain" data-close aria-label="关闭文字提取"><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button></div>
+    <div class="dialog-content">
+      <p class="hint">可直接读取 PDF 文字层。漏字或乱码时，改用本地 OCR 重新识别框内图像。两种方式都不上传书页。</p>
+      <div class="tools"><button class="btn" id="read-layer">读取文字层</button><button class="btn" id="read-ocr">本地 OCR</button></div>
+      <p id="extract-message" role="status"></p>
+      <textarea id="extracted" aria-label="框内文字预览" rows="7" placeholder="提取后可在这里修改…"></textarea>
+    </div>
+    <div class="dialog-foot tools"><button type="button" data-close class="btn">取消</button><button class="btn primary" id="apply-text">替换为正文</button></div>
+  </dialog>
+  <dialog id="formula-dialog" aria-labelledby="formula-title" aria-describedby="formula-warning">
+    <div class="bar dialog-head">
+      <h2 id="formula-title">公式识别与校订</h2>
+      <button class="btn square plain" id="formula-close" aria-label="关闭公式校订" autofocus><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button>
+    </div>
+    <div class="dialog-content">
+      <div class="formula-comparison">
+        <figure>
+          <figcaption>原图裁片</figcaption>
+          <div class="formula-preview"><img id="formula-source" alt="原页选框内的公式" hidden><span class="hint"></span></div>
+        </figure>
+        <figure>
+          <figcaption>重新渲染图</figcaption>
+          <div class="formula-preview"><img id="formula-rendered" alt="由当前 LaTeX 重新渲染的公式" hidden><span class="hint"></span></div>
+        </figure>
+      </div>
+      <div class="formula-feedback" role="status">
+        <strong id="formula-score"></strong>
+        <span id="formula-message"></span>
+      </div>
+      <p class="hint" id="formula-warning">视觉相似不等于数学正确。请逐项核对符号、上下标和分式。</p>
+      <div class="bar formula-field">
+        <label for="formula-latex">LaTeX</label>
+        <div class="tools">
+          <button class="btn plain" id="formula-copy-latex">复制 LaTeX</button>
+          <button class="btn plain" id="formula-copy-mathml">复制 MathML</button>
+        </div>
+      </div>
+      <textarea id="formula-latex" rows="3" maxlength="2000" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="可在本机识别，或直接输入 LaTeX 后回验。"></textarea>
+      <p class="hint" id="formula-copy-message" role="status"></p>
+      <textarea id="formula-copy-text" rows="3" aria-label="待复制的内容" readonly hidden></textarea>
+    </div>
+    <div class="dialog-foot bar">
+      <div class="tools">
+        <button class="btn" id="formula-recognize">本机识别</button>
+        <button class="btn" id="formula-render">重新回验</button>
+      </div>
+      <div class="tools">
+        <button class="btn plain" id="formula-cancel">取消</button>
+        <button class="btn" id="formula-image">只保留原图</button>
+        <button class="btn primary" id="formula-apply">确认采用数学公式</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="export-dialog" aria-labelledby="export-title">
+    <div class="bar dialog-head"><h2 id="export-title">导出校订版</h2><button class="btn square plain" data-close aria-label="关闭导出"><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button></div>
+    <div class="dialog-content">
+      <p>EPUB 使用校订后的文字、阅读顺序和图表区域。PDF 保留原页与文字层，仅更新书签和书目信息。</p>
+      <div class="export-status"><p id="export-message" role="status"></p><progress id="progress" max="100" hidden></progress></div>
+      <div id="downloads"></div>
+    </div>
+    <div class="dialog-foot tools"><button class="btn" data-close>关闭</button><button class="btn primary" id="start-export">开始导出</button></div>
+  </dialog>
+  <dialog id="confirm" aria-labelledby="question"><form method="dialog"><h2 id="question"></h2><p id="reason"></p><div class="tools"><button value="cancel" class="btn" autofocus>取消</button><button value="discard" class="btn" id="discard">放弃修改</button><button value="yes" class="btn primary" id="accept"></button></div></form></dialog>
+</body>
+</html>

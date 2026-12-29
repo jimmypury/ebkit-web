@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#fafaf6">
+  <title>电子书转换 · ebkit</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script defer src="/static/app.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="icon-settings" viewBox="0 0 24 24">
+      <path d="M9.6 4.3 10.2 2h3.6l.6 2.3 2.4 1.4 2.3-.6 1.8 3.2-1.7 1.8v3.8l1.7 1.8-1.8 3.2-2.3-.6-2.4 1.4-.6 2.3h-3.6l-.6-2.3-2.4-1.4-2.3.6-1.8-3.2 1.7-1.8v-3.8L3.1 8.3l1.8-3.2 2.3.6z"/><circle cx="12" cy="12" r="3.3"/>
+    </symbol>
+    <symbol id="icon-upload" viewBox="0 0 24 24"><path d="M12 16V3m-5 5 5-5 5 5M4 14v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></symbol>
+    <symbol id="icon-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="icon-refresh" viewBox="0 0 24 24"><path d="M21 4v6h-6m6 0A9 9 0 0 0 5 6M3 20v-6h6m-6 0a9 9 0 0 0 16 4"/></symbol>
+    <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="icon-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></symbol>
+    <symbol id="icon-trash" viewBox="0 0 24 24"><path d="M3 6h18m-16 0 1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M9 6V3h6v3m-5 4v7m4-7v7"/></symbol>
+    <symbol id="icon-book" viewBox="0 0 24 24"><path d="M6 21h13V3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2Zm-2-2a2 2 0 0 1 2-2h13M10 3v8l2.5-2 2.5 2V3"/></symbol>
+    <symbol id="icon-warning" viewBox="0 0 24 24"><path d="m10.4 4.4-8 13.4A2 2 0 0 0 4.1 21h15.8a2 2 0 0 0 1.7-3.2l-8-13.4a1.9 1.9 0 0 0-3.2 0ZM12 10v4m0 3v.1"/></symbol>
+  </svg>
+  <header class="masthead">
+    <div class="wrap bar">
+      <div class="brand">
+        <svg width="42" height="40" viewBox="0 0 44 40" aria-hidden="true" fill="currentColor">
+          <path d="M2 9.8 19.8 16v21L3.3 31.1A2 2 0 0 1 2 29.2zM42 9.8 24.2 16v21l16.5-5.9a2 2 0 0 0 1.3-1.9z"/>
+          <path fill="#399b82" d="M6 3q11 .4 14 10L6 8zm32 0q-11 .4-14 10l14-5z"/>
+          <path fill="#ffab5b" d="M30 14 36 12v12l-3-1-3 3z"/>
+        </svg>
+        ebkit
+      </div>
+      <div class="tools">
+        <span id="mode" role="status">正在读取设置</span>
+        <button class="btn" id="open-settings"><svg class="icon" aria-hidden="true"><use href="#icon-settings"/></svg>模型设置</button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap">
+    <div class="page-heading">
+      <h1>电子书转换</h1>
+      <span id="layout-mode" class="status" hidden></span>
+    </div>
+    <p class="intro">自动生成可复制的文字层和可跳转的书签，同时导出 PDF 和 EPUB。</p>
+    <p id="model-notice" hidden></p>
+    <input id="files" type="file" accept=".pdf,.zip,application/pdf,application/zip" multiple hidden>
+    <button type="button" id="drop" aria-labelledby="choose" aria-describedby="format hint">
+      <span class="drop-copy">
+        <strong id="drop-title">拖放文件到这里</strong>
+        <span id="format">支持 PDF 或图片 ZIP，单个文件不超过 512 MiB</span>
+        <span class="choose-line">
+          <span class="btn primary" id="choose"><svg class="icon" aria-hidden="true"><use href="#icon-upload"/></svg>选择文件</span>
+          <span id="hint">可多选，每个文件一本书，依次自动转换</span>
+        </span>
+      </span>
+      <img src="/static/books.svg" alt="" draggable="false" width="500" height="300">
+    </button>
+    <section aria-labelledby="tasks-title">
+      <div class="bar tasks-head">
+        <h2 id="tasks-title">转换任务 <span id="count" hidden></span></h2>
+        <div class="tools">
+          <label class="select-wrap">
+            <select id="filter" aria-label="按任务状态筛选">
+              <option value="all">全部状态</option>
+              <option value="active">进行中</option>
+              <option value="done">已完成</option>
+              <option value="failed">失败</option>
+              <option value="cancelled">已取消</option>
+            </select>
+            <svg class="icon" aria-hidden="true"><use href="#icon-down"/></svg>
+          </label>
+          <button id="refresh" class="btn square" aria-label="刷新任务" title="刷新任务"><svg class="icon" aria-hidden="true"><use href="#icon-refresh"/></svg></button>
+        </div>
+      </div>
+      <p id="jobs-error" class="error" role="alert" hidden></p>
+      <div class="panel">
+        <div id="empty">
+          <svg width="82" height="62" viewBox="0 0 82 62" fill="none" aria-hidden="true">
+            <g stroke="#699187" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.8">
+              <rect x="15" y="13" width="12" height="38" rx="2" fill="#e3f0e9"/>
+              <rect x="28" y="7" width="13" height="44" rx="2" fill="#f8faf7"/>
+              <path d="M19 20h4m-4 3h4m-4 22h4m9-32h5m-5 28h5m-5 4h5"/>
+              <g transform="rotate(-19 55 51)"><rect x="54" y="14" width="12" height="37" rx="2" fill="#d1e9de"/><path d="M54 21h12M54 44h12"/></g>
+              <path d="M7 51h67m-62 5h47"/><path d="m58 6 1 6m2-5-5 4M6 30v5m-2.5-2.5h5" stroke="#d59652"/>
+            </g>
+          </svg>
+          <strong>正在加载任务…</strong><p></p>
+        </div>
+        <ul id="jobs" aria-label="转换任务列表"></ul>
+      </div>
+      <div class="visually-hidden" id="updates" role="status"></div>
+    </section>
+  </main>
+  <dialog id="settings" aria-labelledby="settings-title">
+    <form id="settings-form" autocomplete="off" method="dialog">
+      <div class="bar dialog-head">
+        <h2 id="settings-title">模型设置</h2>
+        <button class="btn square plain" type="button" data-close aria-label="关闭设置" autofocus><svg class="icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
+      </div>
+      <div class="dialog-content">
+        <fieldset id="layout" aria-label="版面分析" hidden>
+          <div class="bar">
+            <h3 id="layout-title">本地版面引擎</h3>
+            <div class="select-wrap">
+              <select id="layout-engine" name="engine" aria-labelledby="layout-title" aria-describedby="layout-info layout-priority layout-installed"></select>
+              <svg class="icon" aria-hidden="true"><use href="#icon-down"/></svg>
+            </div>
+          </div>
+          <p class="model-info" id="layout-info">在本机 CPU 上识别正文、插图和表格，辅助 EPUB 段落重排。版面分析不会上传书页。</p>
+          <p class="model-info" id="layout-priority">自动模式优先使用 PP-DocLayoutV3，其次为 DocLayout-YOLO，均不可用时使用本地规则。</p>
+          <p class="model-info" id="layout-installed"></p>
+          <code id="layout-install" hidden>ebkit-layout install pp-doclayout-v3</code>
+        </fieldset>
+        <p id="local-mode"></p>
+        <p class="caution">识图和决策可独立启用。启用后会向对应的远程服务发送书籍内容，转换和测试都可能产生费用。</p>
+        <div id="models"></div>
+        <p class="privacy">手动填写的 API Key 会<strong>以明文保存在服务端的私有文件中</strong>，页面不会回显或在浏览器中保存。留空可保留现有密钥，更改 API URL 后需重新填写。</p>
+      </div>
+      <div class="dialog-foot">
+        <p id="settings-error" role="alert" class="error" hidden></p>
+        <div class="tools">
+          <button type="button" class="btn" data-close>取消</button>
+          <button type="submit" class="btn primary" id="save">保存设置</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+  <template id="model-fields">
+    <fieldset>
+      <div class="bar">
+        <h3></h3>
+        <label class="toggle">启用<input type="checkbox" name="enabled" role="switch"></label>
+      </div>
+      <p class="model-info"></p>
+      <label>API URL<input type="url" name="api_url" placeholder="https://…/v1" autocomplete="off" spellcheck="false"></label>
+      <label>API Key<input type="password" name="api_key" placeholder="输入密钥" autocomplete="off" spellcheck="false"></label>
+      <label class="clear" hidden><input type="checkbox" name="clear_key">清除已保存的密钥</label>
+      <label>模型名<input type="text" name="model" placeholder="服务提供方的模型名称" autocomplete="off" spellcheck="false"></label>
+      <button class="btn test" type="button">测试连接</button>
+      <p class="test-result" role="status"></p>
+    </fieldset>
+  </template>
+  <dialog id="confirm-delete" aria-labelledby="delete-title" aria-describedby="delete-message">
+    <h2 id="delete-title">删除转换任务？</h2>
+    <p id="delete-message"></p>
+    <div class="tools">
+      <button class="btn" id="keep" autofocus>取消</button>
+      <button class="btn danger" id="remove">确认删除</button>
+    </div>
+  </dialog>
+</body>
+</html>
