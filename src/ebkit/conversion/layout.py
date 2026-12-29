@@ -188,10 +188,6 @@ def _crop(page, box, path, *, graphic):
         pix.save(path, output='png')
 
 
-def _margin_key(text):
-    return re.sub(r'\d+', '#', ''.join(text.split()).lower())
-
-
 def _full_bleed(pix, rect, lines):
     """带少量标题的满版照片可能没有可供分割的纸边，检查文字以外的纹理。"""
     if sum(len(t) for t, _, _ in lines) > 180:
@@ -212,7 +208,7 @@ def _full_bleed(pix, rect, lines):
 
 
 def page_layout(page, lines, headings, scripts, work: Path, page_no: int, scan: bool, render,
-                source_lines=None, *, detections=()):
+                source_lines=None, *, detections=(), margins=None):
     """在未旋转坐标上找原生对象，在显示坐标上排版和取图。"""
     rect = page.rect
     native = []
@@ -224,27 +220,30 @@ def page_layout(page, lines, headings, scripts, work: Path, page_no: int, scan: 
         matrix = page.rotation_matrix
         lines = [(txt, size, b * matrix) for txt, size, b in lines]
         native = [(kind, b * matrix) for kind, b in native]
-    if scan and lines:
+    if scan and (lines or margins):
         from .scan_regions import detect_scan
 
         pix = render(page, 1600)
-        found = detect_scan(pix, rect, lines)
+        mask_lines = lines + [(b['text'], b['box'].height, b['box']) for b in (margins or ()) if b['text']]
+        found = detect_scan(pix, rect, mask_lines)
         if not found and _full_bleed(pix, rect, lines):
             found = [('figure', rect)]
         lines = _scan_exponents(pix, rect, lines, scripts)
-    elif not lines:
+    elif not lines and not margins:
         found = [('figure', rect)]
     else:
         found = native
 
     regions = []
-    merged = fuse(found, detections, rect, lines, scan) if lines else [('figure', rect, 'page', None)]
-    filtered, headings, text_regions = text_hints(lines, detections, rect, headings)
+    merged = fuse(found, detections, rect, lines, scan) if lines or margins else [('figure', rect, 'page', None)]
+    filtered, headings, text_regions = text_hints(lines, detections, rect, headings, filter_margins=margins is None)
     if filtered or merged:
         lines = filtered
     for j, (kind, area, source, score) in enumerate(merged):
         box = fitz.Rect(area) & rect
         if box.is_empty:
+            continue
+        if kind == 'figure' and any((box & b['box']).get_area() >= .55 * box.get_area() for b in (margins or ())):
             continue
         region = {'kind': kind, 'box': box, 'source': source, 'confidence': score}
         if kind == 'figure' and box == rect:
@@ -286,41 +285,22 @@ def page_layout(page, lines, headings, scripts, work: Path, page_no: int, scan: 
                 scale = min(6, 1200 / max(clip.width, clip.height))
                 page.get_pixmap(clip=clip, matrix=fitz.Matrix(scale, scale), annots=False).save(path)
                 meta.update(image=path, em=round(clip.width / max(1, meta['size']), 2))
-    edges = {'top': set(), 'bottom': set()}
-    for txt, _, b in lines:
-        if len(txt) <= 90:
-            if b.y1 <= rect.height * .10:
-                edges['top'].add(txt)
-            elif b.y0 >= rect.height * .90:
-                edges['bottom'].add(txt)
-    return blocks, edges
+    return blocks, margins or []
 
 
 def prepare_flow(pages):
-    """删去重复的页眉页脚，避免把章序和正文中的数字视为页码。"""
-    repetitions = Counter()
+    """统计最终阅读内容和已经在重排前分离的页眉、页脚、页码。"""
+    counts = Counter(figure=0, table=0, formula=0, text_tables=0, scripts=0, inline_math=0,
+                     margins=0, headers=0, footers=0, page_numbers=0)
     for page in pages:
-        for side, texts in page['edges'].items():
-            repetitions.update({(side, _margin_key(t)) for t in texts})
-    counts = Counter(figure=0, table=0, formula=0, text_tables=0, scripts=0, inline_math=0, margins=0)
-    for page in pages:
-        edges = page.pop('edges')
-        kept = []
+        for edge in page['margins']:
+            counts['margins'] += 1
+            counts[edge['source'] + 's'] += 1
         for block in page['blocks']:
             kind = block['kind']
-            value = block.get('text', '').strip()
-            if value and kind not in ('heading', 'code') and any(
-                value in texts and (re.fullmatch(r'[-—· ]*\d{1,5}[-—· ]*', value)
-                                    or repetitions[side, _margin_key(value)] >= max(3, len(pages)*.32))
-                for side, texts in edges.items()
-            ):
-                counts['margins'] += 1
-                continue
             if kind in ('figure', 'formula', 'table'):
                 counts[kind] += 1
                 counts['text_tables'] += int(bool(block.get('rows')))
             for tag, _ in block.get('scripts', {}).values():
                 counts['inline_math' if tag == 'math' else 'scripts'] += 1
-            kept.append(block)
-        page['blocks'] = kept
     return dict(counts)

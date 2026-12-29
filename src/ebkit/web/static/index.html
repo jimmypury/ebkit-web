@@ -100,6 +100,27 @@
         <button class="btn square plain" type="button" data-close aria-label="关闭设置" autofocus><svg class="icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
       </div>
       <div class="dialog-content">
+        <fieldset id="ocr" aria-labelledby="ocr-title" hidden>
+          <div class="bar">
+            <h3 id="ocr-title">文字识别 · OCR</h3>
+            <div class="select-wrap">
+              <select id="ocr-engine" aria-labelledby="ocr-title" aria-describedby="ocr-info"></select>
+              <svg class="icon" aria-hidden="true"><use href="#icon-down"/></svg>
+            </div>
+          </div>
+          <p id="ocr-info" class="model-info" role="status"></p>
+          <div id="ocr-remote" hidden></div>
+          <label id="fallback-option"><input type="checkbox" id="ocr-fallback">识别失败时改用本机 RapidOCR</label>
+          <div class="tools probe">
+            <button type="button" class="btn" id="test-ocr" aria-describedby="test-note">测试 OCR</button>
+            <span id="test-note" class="model-info">只测试合成图片。保存后才会用于新任务。</span>
+          </div>
+          <p id="ocr-result" class="test-result" role="status"></p>
+          <details id="ocr-install">
+            <summary>本机引擎状态与安装</summary>
+            <div id="ocr-engines"></div>
+          </details>
+        </fieldset>
         <fieldset id="layout" aria-label="版面分析" hidden>
           <div class="bar">
             <h3 id="layout-title">本地版面引擎</h3>
@@ -114,7 +135,7 @@
           <code id="layout-install" hidden>ebkit-layout install pp-doclayout-v3</code>
         </fieldset>
         <p id="local-mode"></p>
-        <p class="caution">识图和决策可独立启用。启用后会向对应的远程服务发送书籍内容，转换和测试都可能产生费用。</p>
+        <p class="caution" id="legacy-notice">识图和决策可独立启用。启用后会向对应的远程服务发送书籍内容，转换和测试都可能产生费用。</p>
         <div id="models"></div>
         <p class="privacy">手动填写的 API Key 会<strong>以明文保存在服务端的私有文件中</strong>，页面不会回显或在浏览器中保存。留空可保留现有密钥，更改 API URL 后需重新填写。</p>
       </div>

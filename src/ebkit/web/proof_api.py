@@ -13,6 +13,7 @@ from fastapi import HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
+from ebkit.conversion.models import ModelError
 from .proof_store import ProofStore, check, string, validate_box
 
 
@@ -32,6 +33,8 @@ def _worker(tx, output, action, arg):
         else:
             result = load_page(output, arg, action == 'image')
             tx.send(('done', result if action == 'image' else None))
+    except ModelError as exc:
+        tx.send(('ocr_error', str(exc)))
     except Exception as exc:
         tx.send(('failed', type(exc).__name__))
     finally:
@@ -55,6 +58,8 @@ def _process(output, action, arg, *, progress=None, closing=None):
             if msg[0] == 'done':
                 proc.join(2)
                 return msg[1]
+            if msg[0] == 'ocr_error':
+                raise HTTPException(422, msg[1])
             if msg[0] == 'failed':
                 raise RuntimeError(f'校订处理失败（{msg[1]}），请检查页面和校订内容')
             last = time.monotonic()
@@ -70,7 +75,7 @@ def _process(output, action, arg, *, progress=None, closing=None):
             proc.close()
 
 
-def mount_proof(app, jobs, static, files, read_json):
+def mount_proof(app, jobs, static, files, read_json, settings):
     root = '/api/jobs/{ident}/proof'
     exports = {}
     reading = Counter()
@@ -134,10 +139,16 @@ def mount_proof(app, jobs, static, files, read_json):
             return Response(_process(state.output, 'image', n), media_type='image/jpeg')
 
     def extract(ident, n, data):
-        check(isinstance(data, dict) and data.get('mode') in ('pdf', 'ocr'), '请选择文字层或本地 OCR')
+        check(isinstance(data, dict) and data.get('mode') in ('pdf', 'ocr'), '请选择文字层或 OCR')
         box = validate_box(data.get('box'))
+        config = None
+        if data['mode'] == 'ocr':
+            with settings.lock:
+                if ('revision' in data or data.get('engine') == 'remote') and data.get('revision') != settings.revision:
+                    raise HTTPException(409, 'OCR 设置已变更，请重新读取设置后再试')
+                config = settings.for_crop(data)
         with reading_page(ident, n) as state:
-            return _process(state.output, 'extract', (n, box, data['mode']))
+            return _process(state.output, 'extract', (n, box, data['mode'], config))
 
     @app.post(root + '/pages/{n}/extract')
     async def extract_text(ident: str, n: int, request: Request):

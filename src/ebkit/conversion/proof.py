@@ -31,13 +31,15 @@ def _points(coords, rect):
     return fitz.Rect(*(v * dim / 1000 for v, dim in zip(coords, (rect.width, rect.height) * 2))) & rect
 
 
-def snapshot(folder, page, blocks, *, source='pdf', warnings=()):
+def snapshot(folder, page, blocks, *, source='pdf', warnings=(), margins=()):
     """将阅读顺序、原始区域、脚注与数学片段保存成可恢复的数据。"""
     n = page.number + 1
     rect = page.rect
     items = []
     inline = {}
-    for i, block in enumerate(blocks):
+    top = [b for b in margins if b['margin']['side'] == 'top']
+    bottom = [b for b in margins if b['margin']['side'] == 'bottom']
+    for i, block in enumerate([*top, *blocks, *bottom]):
         text = block.get('text', block.get('alt', ''))
         inline_formulas = []
         for marker, (tag, data) in sorted(block.get('scripts', {}).items()):
@@ -58,8 +60,11 @@ def snapshot(folder, page, blocks, *, source='pdf', warnings=()):
             text = text.replace(marker, token)
         item = dict(id=f'p{n}-b{i+1}', kind=block['kind'], text=text,
                     box=_normal(block['box'], rect), level=block.get('level', 2 if block['kind']=='heading' else 1),
-                    excluded=False, break_before=bool(block.get('new_paragraph')),
+                    excluded=bool(block.get('excluded')), break_before=bool(block.get('new_paragraph')),
                     source=block.get('source', source), confidence=block.get('confidence'))
+        if 'margin' in block:
+            item['margin'] = block['margin']
+            item['break_before'] = True
         if block.get('rows'):
             item['rows'] = block['rows']
         if block.get('formula'):
@@ -107,8 +112,9 @@ def load_page(output: Path, n: int, image: bool):
             return recover_page(output, page, report, LayoutReader(report.get('layout_engine', 'auto'), []), Path(tmp))
 
 
-def extract_region(output, n, coords, mode):
-    """只在本地分析指定区域，不采用任务的模型路由，也不直接写入校订稿。"""
+def extract_region(output, n, coords, mode, config=None):
+    """按用户确认的引擎分析选区，旧请求只在本地运行，不直接写入校订稿。"""
+    from .ocr import Reader
     from .pipeline import LocalReader
     from .reflow import join_text
 
@@ -124,8 +130,9 @@ def extract_region(output, n, coords, mode):
             scale = min(6, 2000 / max(clip.width, clip.height))
             pix = page.get_pixmap(clip=clip, matrix=fitz.Matrix(scale, scale), alpha=False,
                                   colorspace=fitz.csRGB, annots=False)
-            rows = LocalReader()(pix.tobytes('png'), pix.width, pix.height)
-            lines = [row['text'] for row in rows]
+            reader = Reader(config or {}, LocalReader())
+            image = pix.tobytes('png') if reader.engine == 'rapidocr' else pix.tobytes('jpeg', jpg_quality=94)
+            return reader.crop(image, pix.width, pix.height)
         text = ''
         for line in lines:
             text = join_text(text, line)
@@ -143,6 +150,8 @@ def _restore(page, items, inline, temp):
         box = _points(item['box'], page.rect)
         kind, text = item['kind'], item['text']
         block = dict(kind=kind, box=box, new_paragraph=item['break_before'], level=item['level'])
+        if item.get('source') in ('header', 'footer', 'page_number'):
+            block.update(new_paragraph=True, running_matter=True)
         if kind in VISUAL:
             if text:
                 block['alt'] = text
@@ -185,6 +194,7 @@ def export_review(output: Path, target: Path, draft: dict, progress):
 
     report = json.loads((output / 'report.json').read_bytes())
     pages, warnings = [], []
+    margin_counts = {'excluded': 0, 'restored': 0}
     formulas = FormulaBook()
     detector = None
     toc = draft['toc']
@@ -199,6 +209,9 @@ def export_review(output: Path, target: Path, draft: dict, progress):
                 detector = LayoutReader(report.get('layout_engine', 'auto'), warnings)
             data = recover_page(output, page, report, detector, temp)
             items = draft['changes'].get(str(n), data['blocks'])
+            for item in items:
+                if item.get('source') in ('header', 'footer', 'page_number'):
+                    margin_counts['excluded' if item['excluded'] else 'restored'] += 1
             record = _restore(page, items, data['inline'], temp)
             formulas.process(record['blocks'], n,
                              lambda: progress(int(85 * (n - 1) / total), f'回验公式 · 第 {n} 页'))
@@ -217,6 +230,6 @@ def export_review(output: Path, target: Path, draft: dict, progress):
         _verify_pdf(target / 'book.pdf', total, toc, [])
     summary = dict(revision=draft['revision'], title=title, author=author, pages=total, outline=toc,
                    edited_pages=sorted(map(int, draft['changes'])), reviewed_pages=draft['reviewed_pages'],
-                   warnings=warnings, remote_calls=0, **formula_report,
+                   warnings=warnings, remote_calls=0, margins=margin_counts, **formula_report,
                    note='校订版 EPUB 采用校订正文和区域。PDF 保留原版面和文字层，仅修改书目信息及目录。')
     atomic_write_text(target / 'report.json', json.dumps(summary, ensure_ascii=False, indent=2))

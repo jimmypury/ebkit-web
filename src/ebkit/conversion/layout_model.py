@@ -8,8 +8,10 @@ import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import fitz
+if TYPE_CHECKING:
+    import fitz
 
 PP = 'pp-doclayout-v3'
 YOLO = 'doclayout-yolo'
@@ -45,8 +47,6 @@ def status(engine='auto'):
 
 
 def install(engine, source=None):
-    import httpx
-
     target = weights(engine)
     if verified(engine):
         return target
@@ -66,6 +66,8 @@ def install(engine, source=None):
                 with Path(source).open('rb') as stream:
                     save(iter(lambda: stream.read(1048576), b''))
             else:
+                import httpx
+
                 with httpx.stream('GET', BASE + model, follow_redirects=True, timeout=90) as response:
                     response.raise_for_status()
                     save(response.iter_bytes(1048576))
@@ -143,6 +145,7 @@ class LayoutReader:
 
     def _predict(self, pix, rect):
         import cv2
+        import fitz
         import numpy as np
 
         rgb = np.frombuffer(pix.samples_mv, np.uint8).reshape(pix.height, pix.width, 3)

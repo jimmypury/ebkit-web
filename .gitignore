@@ -14,7 +14,18 @@ config/ai.secrets.env
 .env.*
 !.env.example
 .venv/
-.ebkit-web/
+# Only empty directory markers belong in Git. Ignore jobs, settings, weights,
+# tokenizer files and the entire extracted native runtime, including new files.
+/.ebkit-web/*
+!/.ebkit-web/models/
+/.ebkit-web/models/**
+!/.ebkit-web/models/**/
+!/.ebkit-web/models/.gitkeep
+!/.ebkit-web/models/pix2text-mfr-1.5/.gitkeep
+!/.ebkit-web/models/ocr/.gitkeep
+!/.ebkit-web/models/ocr/glm-ocr/.gitkeep
+!/.ebkit-web/models/ocr/deepseek-ocr-2/.gitkeep
+!/.ebkit-web/models/ocr/llama-b13800/.gitkeep
 
 # Personal configuration, uploaded books and local test inputs
 /config/ai.yaml
@@ -32,6 +43,11 @@ config/ai.secrets.env
 
 # Local model weights, catalog files and generated reports
 *.onnx
+*.gguf
+*.gguf.partial
+*.partial
+*.onnx.data
+*.tar.gz
 *.safetensors
 *.pt
 *.pth

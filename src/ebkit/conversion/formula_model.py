@@ -46,8 +46,6 @@ def installed(*, checksum=False):
 
 def install(source=None, endpoint='https://huggingface.co'):
     """Only the installer accesses the network. Validate the full bundle before publishing it."""
-    import httpx
-
     folder = model_dir()
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
@@ -64,6 +62,8 @@ def install(source=None, endpoint='https://huggingface.co'):
                                 raise FormulaModelError(f'{name} 大小错误')
                             f.write(chunk)
                 else:
+                    import httpx
+
                     url = f'{endpoint.rstrip("/")}/breezedeus/{MODEL}/resolve/{REVISION}/{name}'
                     with httpx.stream('GET', url, follow_redirects=True, timeout=120) as response:
                         response.raise_for_status()

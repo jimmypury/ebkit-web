@@ -1275,7 +1275,7 @@ def _flow_body(zf, manifest, pages, begin, end, labels, width):
                     previous = ''
                     index = cursor
                     continue
-            previous = block.get('text', '') if kind == 'paragraph' else ''
+            previous = block.get('text', '') if kind == 'paragraph' and not block.get('running_matter') else ''
             caption = captions.get(key)
             out.append(render_block(block, number, index, caption))
             if kind == 'heading':

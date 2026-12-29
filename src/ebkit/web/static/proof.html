@@ -7,6 +7,7 @@
   <title>书页校订 · ebkit</title>
   <link rel="stylesheet" href="/static/app.css">
   <link rel="stylesheet" href="/static/proof.css">
+  <script defer src="/static/region-ocr.js"></script>
   <script defer src="/static/proof.js"></script>
 </head>
 <body>
@@ -44,6 +45,7 @@
     </form>
     <div class="tools commands">
       <button class="btn plain" id="metadata" disabled><svg class="icon" aria-hidden="true"><use href="#book"/></svg>书目<span>与目录</span></button>
+      <button class="btn plain" id="skip-ocr" hidden>跳过识别</button>
       <button class="btn" id="save" title="保存校订 (Ctrl / ⌘ + S)" disabled>保存</button>
       <button class="btn primary" id="export" disabled><svg class="icon" aria-hidden="true"><use href="#out"/></svg>导出</button>
     </div>
@@ -58,20 +60,40 @@
     <section id="viewer" class="panel" aria-labelledby="scan-title">
       <div class="toolbar">
         <h2 id="scan-title">原页</h2>
+        <div id="legend"><span class="body-color">正文</span><span class="heading-color">标题</span><span class="figure-color">图表与公式</span><span class="omit-color">已排除</span></div>
         <label class="check"><input type="checkbox" id="boxes" checked>识别框</label>
         <div class="tools zoom">
           <button class="btn plain square" id="smaller" title="缩小" aria-label="缩小"><svg class="icon" aria-hidden="true"><use href="#minus"/></svg></button>
           <button class="btn plain" id="fit" title="恢复整页显示">100%</button>
           <button class="btn plain square" id="larger" title="放大" aria-label="放大"><svg class="icon" aria-hidden="true"><use href="#plus"/></svg></button>
         </div>
-        <button class="btn" id="draw" aria-pressed="false"><svg class="icon" aria-hidden="true"><use href="#crop"/></svg>画框</button>
+        <button class="btn plain" id="undo-box" title="撤销上一步校订" disabled><svg class="icon" aria-hidden="true"><use href="#undo-icon"/></svg>撤销</button>
       </div>
+      <div class="tools" id="box-tools" role="group" aria-label="原页区域编辑">
+        <label for="draw-kind">框选类型</label><select id="draw-kind" aria-label="新建区域类型"></select>
+        <button class="btn primary" id="draw" aria-pressed="false" disabled><svg class="icon" aria-hidden="true"><use href="#plus"/></svg>新建区域</button>
+        <button class="btn" id="redraw" aria-pressed="false" disabled><svg class="icon" aria-hidden="true"><use href="#crop"/></svg>重画选框</button>
+        <button class="btn plain" id="box-precision" aria-expanded="false" aria-controls="box-form" disabled>精调</button>
+        <button class="btn" id="auto-ocr-settings" aria-haspopup="dialog" title="调整区域后的自动识别设置">自动 OCR · 2 秒</button>
+      </div>
+      <form id="box-form" hidden>
+        <div class="box-fields">
+          <label>左<input type="number" step="any" inputmode="decimal" min="0" max="1000" required></label>
+          <label>上<input type="number" step="any" inputmode="decimal" min="0" max="1000" required></label>
+          <label>右<input type="number" step="any" inputmode="decimal" min="0" max="1000" required></label>
+          <label>下<input type="number" step="any" inputmode="decimal" min="0" max="1000" required></label>
+        </div>
+        <div class="tools"><span class="hint" id="box-validity" role="status"></span><button class="btn plain" id="box-discard" type="button">取消</button><button class="btn" id="box-apply">应用</button></div>
+      </form>
       <div id="viewport" tabindex="0" aria-label="原页图像与识别框">
         <div id="paper" hidden><img id="scan" alt="" draggable="false"><div id="regions"></div></div>
         <div id="image-state" class="placeholder"><span>正在载入原页…</span><button id="reload-image" class="btn" hidden>重新载入</button></div>
       </div>
-      <div id="legend" class="strip"><span class="body-color">正文</span><span class="heading-color">标题</span><span class="figure-color">图表与公式</span><span class="omit-color">已排除</span></div>
-      <div id="draw-help" class="strip" hidden><label>拖动画框添加 <select id="draw-kind"><option value="figure">插图</option><option value="table">表格</option><option value="formula">公式</option></select></label><button class="btn plain" id="cancel-draw">取消画框</button></div>
+      <div id="box-status" class="strip">
+        <strong id="box-label"></strong><span id="box-hint" role="status"></span>
+        <button id="box-extract" class="btn" hidden>按框取字</button>
+        <button id="cancel-draw" class="btn plain" hidden>取消画框</button>
+      </div>
     </section>
     <section id="editor" class="panel" aria-labelledby="edit-title">
       <div class="toolbar">
@@ -80,6 +102,12 @@
         <button class="btn plain" id="reset"><svg class="icon" aria-hidden="true"><use href="#reset-icon"/></svg>恢复本页</button>
         <button class="btn" id="add"><svg class="icon" aria-hidden="true"><use href="#plus"/></svg>添加段落</button>
       </div>
+      <div id="margin-tools" class="tools" role="group" aria-label="本页识别的页眉、页脚和页码" hidden>
+        <span id="margin-count" role="status"></span>
+        <button class="btn plain" id="margin-next" aria-controls="blocks regions">定位</button>
+        <button class="btn" id="margin-keep" title="在 EPUB 中保留本页识别的全部页眉、页脚和页码">全部保留</button>
+        <button class="btn" id="margin-exclude" title="从 EPUB 排除本页识别的全部页眉、页脚和页码">全部排除</button>
+      </div>
       <div id="blocks" aria-label="按阅读顺序编辑内容"></div>
       <div class="strip" id="selection"></div>
     </section>
@@ -87,8 +115,25 @@
   </main>
   <footer>
     <div class="tools"><span id="summary"></span><button id="next-pending" class="btn plain" disabled>下一待校页<svg class="icon" aria-hidden="true"><use href="#right"/></svg></button></div>
-    <span>文字和区域校订用于 EPUB，PDF 仅更新书签与书目。</span>
+    <span>排除与编辑仅影响 EPUB。PDF 保留原页，仅更新书签与书目。</span>
   </footer>
+  <dialog id="auto-ocr-dialog" aria-labelledby="auto-ocr-title">
+    <form id="auto-ocr-form">
+      <div class="bar dialog-head">
+        <h2 id="auto-ocr-title">调整后自动识别</h2>
+        <button class="btn square plain" type="button" data-close aria-label="关闭自动识别设置"><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button>
+      </div>
+      <div class="dialog-content">
+        <label class="check"><input type="checkbox" id="auto-ocr-enabled" checked>移动、缩放、重画或切换类型后自动识别</label>
+        <label class="bar">停止调整后等待<span class="tools"><input type="number" id="auto-ocr-delay" min="0.1" max="60" step="0.1" inputmode="decimal" value="2" required>秒</span></label>
+        <label class="bar">本机文字引擎<select id="auto-ocr-engine"><option value="auto">跟随工作台</option></select></label>
+        <p class="hint" id="auto-ocr-detail" role="status"></p>
+        <p class="hint">自动识别只在本机运行。普通文字会更新到草稿，可撤销。手工校文、图表和行内标记保留原内容，另列候选。独立公式交给公式模型。</p>
+        <p class="hint">每个区域独立计时，等待范围 0.1–60 秒。此偏好保存在当前浏览器。</p>
+      </div>
+      <div class="dialog-foot tools"><button type="button" class="btn" data-close>取消</button><button class="btn primary" id="auto-ocr-apply">应用设置</button></div>
+    </form>
+  </dialog>
   <dialog id="book-dialog" aria-labelledby="book-title">
     <form id="book-form" autocomplete="off">
       <div class="bar dialog-head"><h2 id="book-title">书目与目录</h2><button class="btn square plain" type="button" data-close aria-label="关闭书目与目录"><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button></div>
@@ -104,8 +149,14 @@
   <dialog id="extract-dialog" aria-labelledby="extract-title">
     <div class="bar dialog-head"><h2 id="extract-title">提取框内文字</h2><button class="btn square plain" data-close aria-label="关闭文字提取"><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button></div>
     <div class="dialog-content">
-      <p class="hint">可直接读取 PDF 文字层。漏字或乱码时，改用本地 OCR 重新识别框内图像。两种方式都不上传书页。</p>
-      <div class="tools"><button class="btn" id="read-layer">读取文字层</button><button class="btn" id="read-ocr">本地 OCR</button></div>
+      <p class="hint">先读取 PDF 文字层。漏字或乱码时，可用 OCR 重新识别框内图像。</p>
+      <div class="tools" id="extract-tools">
+        <button class="btn" id="read-layer">读取文字层</button>
+        <select id="extract-engine" aria-label="框选 OCR 引擎" aria-describedby="extract-info" hidden></select>
+        <button class="btn" id="read-ocr" aria-describedby="extract-info" disabled>本地 OCR</button>
+      </div>
+      <p id="extract-info" class="hint" role="status"></p>
+      <button class="btn" id="reload-ocr" hidden>重新读取 OCR 设置</button>
       <p id="extract-message" role="status"></p>
       <textarea id="extracted" aria-label="框内文字预览" rows="7" placeholder="提取后可在这里修改…"></textarea>
     </div>
@@ -162,8 +213,8 @@
       <div class="export-status"><p id="export-message" role="status"></p><progress id="progress" max="100" hidden></progress></div>
       <div id="downloads"></div>
     </div>
-    <div class="dialog-foot tools"><button class="btn" data-close>关闭</button><button class="btn primary" id="start-export">开始导出</button></div>
+    <div class="dialog-foot tools"><button class="btn plain" id="export-skip-ocr" hidden>跳过识别</button><button class="btn" data-close>关闭</button><button class="btn primary" id="start-export">开始导出</button></div>
   </dialog>
-  <dialog id="confirm" aria-labelledby="question"><form method="dialog"><h2 id="question"></h2><p id="reason"></p><div class="tools"><button value="cancel" class="btn" autofocus>取消</button><button value="discard" class="btn" id="discard">放弃修改</button><button value="yes" class="btn primary" id="accept"></button></div></form></dialog>
+  <dialog id="confirm" aria-labelledby="question" aria-describedby="reason"><form method="dialog"><h2 id="question"></h2><p id="reason"></p><div class="tools"><button value="cancel" class="btn" autofocus>取消</button><button value="discard" class="btn" id="discard">放弃修改</button><button value="yes" class="btn primary" id="accept"></button></div></form></dialog>
 </body>
 </html>

@@ -7,6 +7,7 @@ import threading
 import uuid
 from pathlib import Path
 
+from ebkit.conversion import ocr
 from ebkit.conversion.models import ModelError, normalize_url
 from ebkit.conversion.layout_model import MODELS, status as layout_status
 from ebkit.infra.jsonio import atomic_write_text
@@ -40,9 +41,20 @@ class Settings:
                             'model': getenv(role.upper() + '_MODEL') or 'auto/qwen3.8-flash',
                             'from_env': bool(self.key)} for role in ROLES}
         self.layout = 'auto'
+        self.ocr = {'engine': 'rapidocr', 'fallback': True}
         if self.path.is_file():
             self.data = json.loads(self.path.read_text('utf-8'))
             self.layout = self.data.pop('layout', {}).get('engine', 'auto')
+            # Preserve a previous explicit opt-in without enabling a remote engine by default.
+            policy = self.data.pop('ocr', None)
+            if policy is None:
+                if self.data['vision']['enabled']:
+                    self.ocr['engine'] = 'remote'
+            else:
+                self.ocr = self._policy(policy)
+                if self.ocr['engine'] == 'remote' and self.data['vision']['enabled'] is not True:
+                    self.ocr['engine'] = 'rapidocr'
+                self.data['vision']['enabled'] = self.ocr['engine'] == 'remote'
 
     def _key(self, config):
         if config.get('from_env') and config['api_url'] == self.url:
@@ -55,6 +67,7 @@ class Settings:
         with self.lock:
             out = {'local_ocr': find_spec('rapidocr_onnxruntime') is not None, 'revision': self.revision}
             out['layout'] = layout_status(self.layout)
+            out['ocr'] = {**self.ocr, 'engines': ocr.choices()}
             for role, cfg in self.data.items():
                 out[role] = {k: cfg[k] for k in ('enabled', 'model', 'api_url')}
                 out[role]['key_set'] = bool(self._key(cfg))
@@ -93,32 +106,84 @@ class Settings:
                 raise ModelError('远程模型需要密钥，修改接口地址后须重新填写')
         return cfg
 
+    def _policy(self, data):
+        if not isinstance(data, dict) or set(data) - {'engine', 'fallback'}:
+            raise ModelError('OCR 设置格式不正确')
+        engine = ocr.validate(data.get('engine', self.ocr['engine']))
+        fallback = data.get('fallback', self.ocr['fallback'])
+        if type(fallback) is not bool:
+            raise ModelError('OCR 回退开关必须是布尔值')
+        return {'engine': engine, 'fallback': fallback}
+
     def save(self, body: dict) -> dict:
         with self.lock:
-            if not isinstance(body, dict) or not body or set(body) - {*ROLES, 'layout'}:
-                raise ModelError('请提交识图或决策模型设置')
+            if not isinstance(body, dict) or not body or set(body) - {*ROLES, 'layout', 'ocr'}:
+                raise ModelError('请提交 OCR、版面或决策模型设置')
             layout = body.get('layout', {'engine': self.layout})
             if not isinstance(layout, dict) or layout.get('engine') not in ('auto', 'rules', *MODELS):
                 raise ModelError('请选择有效的本地版面引擎')
             engine = layout['engine']
             if engine in MODELS and engine not in layout_status()['installed']:
                 raise ModelError('本地版面模型未安装')
-            updated = {**self.data, **{role: self._prepare(role, body[role]) for role in ROLES if role in body}}
-            saved = {**updated, 'layout': {'engine': engine}}
+            policy = self._policy(body.get('ocr', {}))
+            vision = body.get('vision', {})
+            if not isinstance(vision, dict):
+                raise ModelError('远程 OCR 配置格式不正确')
+            if 'enabled' in vision:
+                if type(vision['enabled']) is not bool:
+                    raise ModelError('模型开关格式不正确')
+                if 'ocr' in body and vision['enabled'] != (policy['engine'] == 'remote'):
+                    raise ModelError('远程识图开关与 OCR 选择冲突')
+                if 'ocr' not in body:
+                    if vision['enabled']:
+                        policy['engine'] = 'remote'
+                    elif policy['engine'] == 'remote':
+                        policy['engine'] = 'rapidocr'
+            if 'ocr' in body:
+                ocr.validate(policy['engine'], available=True)
+            updated = self.data.copy()
+            if 'ocr' in body or 'vision' in body:
+                updated['vision'] = self._prepare('vision', {**vision, 'enabled': policy['engine'] == 'remote'})
+            if 'decision' in body:
+                updated['decision'] = self._prepare('decision', body['decision'])
+            saved = {**updated, 'layout': {'engine': engine}, 'ocr': policy}
             atomic_write_text(self.path, json.dumps(saved, ensure_ascii=False))
             self.layout = engine
+            self.ocr = policy
             self.data = updated
             self.revision = uuid.uuid4().hex
             return self.public()
 
     def for_test(self, role, body):
         with self.lock:
+            if role == 'ocr':
+                if not isinstance(body, dict):
+                    raise ModelError('OCR 测试格式不正确')
+                engine = ocr.validate(body.get('engine'), available=True)
+                result = {'ocr': {'engine': engine, 'fallback': False}}
+                if engine == 'remote':
+                    result['vision'] = self.for_test('vision', body.get('vision', {}))
+                return result
             cfg = self._prepare(role, body, test=True)
             return {**cfg, 'api_key': self._key(cfg)}
+
+    def for_crop(self, body):
+        with self.lock:
+            engine = ocr.validate(body.get('engine', 'rapidocr'), available=True)
+            result = {'ocr': {'engine': engine, 'fallback': self.ocr['fallback']}}
+            if engine == 'remote':
+                if self.ocr['engine'] != 'remote' or body.get('confirm_remote') is not True:
+                    raise ModelError('请先启用远程 OCR 并确认本次发送选区')
+                if body.get('revision') != self.revision:
+                    raise ModelError('远程 OCR 设置已更新，请重新选择并确认')
+                result['vision'] = self.for_test('vision', {})
+            return result
 
     def snapshot(self, *, local=False) -> dict:
         with self.lock:
             result = {'layout_engine': self.layout}
+            if not local or self.ocr['engine'] not in ('rapidocr', 'remote'):
+                result['ocr'] = self.ocr.copy()
             if not local:
                 result.update({role: self.for_test(role, {}) for role in ROLES if self.data[role]['enabled']})
             return result

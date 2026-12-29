@@ -5,10 +5,6 @@ import base64
 import json
 from urllib.parse import urlsplit
 
-import httpx
-
-from ebkit.adapters.ai_http.client import extract_json_object
-
 
 class ModelError(ValueError):
     pass
@@ -31,6 +27,9 @@ def normalize_url(value: str) -> str:
 
 
 def chat(config: dict, task: str, image: bytes | None = None) -> dict:
+    import httpx
+    from ebkit.adapters.ai_http.client import extract_json_object
+
     url = normalize_url(config['api_url']) + '/chat/completions'
     headers = {'User-Agent': 'ebkit/0.1.0', 'Accept': 'application/json'}
     if config.get('api_key'):

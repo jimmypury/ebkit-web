@@ -15,7 +15,8 @@ from ebkit.infra.jsonio import atomic_write_text
 
 ACTIVE = ('queued', 'running')
 SUMMARY = ('pages', 'ocr_pages', 'bookmarks', 'warnings', 'vision_calls', 'decision_calls',
-           'outline_source', 'text_pages', 'epub_layout', 'layout_engine', 'layout_model_pages', 'formula_summary')
+           'outline_source', 'text_pages', 'epub_layout', 'layout_engine', 'layout_model_pages', 'formula_summary',
+           'ocr_summary')
 
 
 def _child(folder: Path, name: str, config: dict, pipe):
@@ -99,7 +100,10 @@ class Jobs:
                                progress=0, report=None, error=None)
             event = self.events[ident] = threading.Event()
             if local_reflow:
+                policy = config.get('ocr', {})
                 config = {'layout_engine': config.get('layout_engine', 'auto')}
+                if policy.get('engine') in ('deepseek-ocr-2', 'glm-ocr'):
+                    config['ocr'] = {'engine': policy['engine'], 'fallback': policy.get('fallback', True)}
             self.pool.submit(self._run, ident, name, config, event)
             return job
 

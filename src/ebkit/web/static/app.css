@@ -53,6 +53,7 @@ h2 { font-size: 22px; line-height: 1.4; font-weight: 680; }
 h3 { font-size: 17px; }
 .intro { margin-top: 10px; color: var(--muted); font-size: 16px; }
 #model-notice, .caution { color: var(--orange); margin-top: 6px; font-size: 14px; }
+#model-notice, #mode { overflow-wrap: anywhere; }
 #drop {
   position: relative; display: flex; align-items: center; text-align: left; width: 100%;
   margin-top: 26px; padding: 42px 5%; min-height: 266px; overflow: hidden;
@@ -115,9 +116,27 @@ dialog::backdrop { background: #10292266; }
 .dialog-content { padding: 20px 26px; overflow: auto; overscroll-behavior: contain; }
 #models { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 18px 0; }
 fieldset { border: 1px solid var(--line); border-radius: 12px; background: #fbfcf9; padding: 18px; min-width: 0; }
-#layout { margin-bottom: 18px; }
+#layout, #ocr { margin-bottom: 18px; }
 #layout-installed { color: var(--green); }
-#layout-install { display: block; margin-top: 6px; padding: 6px 10px; border-radius: 6px; background: var(--mint); font-size: 13px; overflow-wrap: anywhere; user-select: all; }
+#layout-install, #ocr-engines code { display: block; margin-top: 6px; padding: 6px 10px; border-radius: 6px; background: var(--mint); font-size: 13px; overflow-wrap: anywhere; user-select: all; white-space: pre-wrap; }
+#ocr-info.caution { color: var(--orange); }
+#fallback-option { display: flex; align-items: center; gap: 8px; font-weight: 450; cursor: pointer; }
+#fallback-option input { width: 16px; height: 16px; flex: none; }
+#ocr .probe { margin-top: 14px; justify-content: flex-start; flex-wrap: wrap; }
+#test-note { margin-top: 0; }
+#ocr-install { border-top: 1px solid var(--line); border-radius: 0; padding: 12px 0 0; margin-top: 14px; background: transparent; color: var(--ink); }
+#ocr-install summary { color: var(--green); font-weight: 550; }
+.engine-status { margin-top: 12px; }
+.engine-status .status { margin-left: 8px; }
+#ocr-remote fieldset { padding: 0; border: 0; }
+#models > :only-child { grid-column: 1 / -1; }
+@media (min-width: 721px) {
+  #ocr-remote fieldset, #models > :only-child { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 14px; align-items: start; }
+  #models > :only-child :is(.bar, .model-info, .test-result) { grid-column: 1 / -1; }
+  #settings .clear { grid-column: 2; grid-row: 4; }
+  #ocr-remote .clear { grid-row: 2; }
+  #models > :only-child .test { grid-column: 1; justify-self: start; }
+}
 fieldset label { display: block; font-size: 14px; font-weight: 550; margin-top: 12px; }
 .toggle, .clear { gap: 7px; cursor: pointer; font-weight: 450; }
 .toggle { margin: 0; }
@@ -175,8 +194,8 @@ dialog .tools { justify-content: flex-end; }
   .actions .btn { font-size: 13px; padding-inline: 8px; gap: 5px; }
   .actions .plain { margin-left: auto; }
   #models { grid-template-columns: minmax(0, 1fr); }
-  #layout .bar { flex-direction: column; align-items: stretch; }
-  #layout-engine { width: 100%; min-width: 0; }
+  #layout .bar, #ocr .bar { flex-direction: column; align-items: stretch; }
+  #layout-engine, #ocr-engine { width: 100%; min-width: 0; }
   .dialog-head, .dialog-foot, .dialog-content { padding: 14px 16px; }
   fieldset { padding: 14px; }
   input:not([type=checkbox]) { font-size: 16px; }

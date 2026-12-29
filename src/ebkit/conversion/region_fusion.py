@@ -129,8 +129,8 @@ def fuse(regions, detections: list[Detection], rect, lines, scan):
     return sorted(selected, key=lambda item: (item[1].y0, item[1].x0))
 
 
-def text_hints(lines, detections, rect, headings):
-    """Only remove short marginal items. Preserve ordinary body text in uncertain boxes."""
+def text_hints(lines, detections, rect, headings, *, filter_margins=True):
+    """The full-book pass handles margins; isolated legacy pages only have model hints."""
     paragraphs, titles, margins = [], [], []
     for d in detections:
         if d.label == 'text' and d.score >= .40:
@@ -145,7 +145,7 @@ def text_hints(lines, detections, rect, headings):
         if (len(text) <= 4 and (box.x0 > .968 * rect.width or box.x1 < .032 * rect.width)
                 and len(paragraphs) >= 3 and not any(coverage(box, b) > .5 for b in paragraphs)):
             continue
-        if len(text) <= 50 and _margin(box, rect) and any(coverage(box, m) >= .55 for m in margins):
+        if filter_margins and len(text) <= 50 and _margin(box, rect) and any(coverage(box, m) >= .55 for m in margins):
             continue
         keep.append((text, size, box))
         if any(coverage(box, t) >= .65 for t in titles) and 2 <= len(text) <= 78:

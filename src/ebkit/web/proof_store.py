@@ -63,7 +63,7 @@ def _table(rows, original):
     return result
 
 
-def _formula(data, old):
+def _formula(data, old, *, preview=False):
     # 自动识别结果仅来自本地快照。确认稿重新解析并渲染，不接受客户端给出的 XML、图片或分数。
     if data is None:
         return old
@@ -71,6 +71,11 @@ def _formula(data, old):
     mode = data.get('mode', 'auto')
     check(mode in ('image', 'mathml', 'auto'), '无效的公式模式')
     if mode == 'auto':
+        if preview and not old and data.get('latex'):
+            # Retain only the suggested transcription. Export runs the recognizer
+            # again on the saved rectangle and never trusts a browser's verdict.
+            return dict(latex=string(data['latex'], 2000), mode='auto', status='review',
+                        score=None, reason='自动识别候选，导出时重新回验')
         return old
     latex = string(data.get('latex', ''), 2000)
     if mode == 'mathml':
@@ -105,6 +110,14 @@ def _inline_candidates(blocks, original):
             block['inline_formulas'] = items
 
 
+def _protect_corrections(blocks, original):
+    """Older drafts have no provenance. Treat changed text as a human correction."""
+    old_text = {b['id']: b['text'] for b in original['blocks']}
+    for block in blocks:
+        if block['text'] and block['text'] != old_text.get(block['id']):
+            block.setdefault('text_edited', True)
+
+
 def validate_blocks(blocks, original):
     check(isinstance(blocks, list) and len(blocks) <= 2000, '单页最多可保存 2000 个内容块')
     by_id = {b['id']: b for b in original['blocks']}
@@ -123,10 +136,16 @@ def validate_blocks(blocks, original):
                      break_before=item.get('break_before', False),
                      source=old.get('source', 'manual'), confidence=old.get('confidence'))
         check(type(block['excluded']) is bool and type(block['break_before']) is bool, '排除或分段选项无效')
+        if 'text_edited' in item:
+            check(type(item['text_edited']) is bool, '手动校文标志格式有误')
+            block['text_edited'] = item['text_edited']
+        if 'margin' in old:
+            block['margin'] = old['margin']
         if kind == 'table' and item.get('rows'):
             block['rows'] = _table(item['rows'], old.get('rows'))
         if kind == 'formula':
-            formula = _formula(item.get('formula'), old.get('formula') if old.get('box') == box else None)
+            formula = _formula(item.get('formula'), old.get('formula') if old.get('box') == box else None,
+                               preview=True)
             if formula:
                 block['formula'] = formula
         if kind not in VISUAL and 'inline_formulas' in item:
@@ -181,6 +200,11 @@ class ProofStore:
         original = json.loads(self.original(n).read_bytes())
         draft = self.load()
         blocks = draft['changes'].get(str(n), original['blocks'])
+        margin_info = {b['id']: b['margin'] for b in original['blocks'] if 'margin' in b}
+        _protect_corrections(blocks, original)
+        for b in blocks:
+            if b['id'] in margin_info:
+                b['margin'] = margin_info[b['id']]
         _inline_candidates(blocks, original)
         return dict(page=n, revision=draft['revision'], reviewed=n in draft['reviewed_pages'],
                     blocks=blocks, warnings=original.get('warnings', []))
@@ -195,6 +219,7 @@ class ProofStore:
             blocks = original['blocks']
         else:
             blocks = validate_blocks(data.get('blocks'), original)
+            _protect_corrections(blocks, original)
             draft['toc'] = validate_toc(data.get('toc'), self.total)
             draft['title'] = string(data.get('title'), 500).strip()
             draft['author'] = string(data.get('author', ''), 500).strip()

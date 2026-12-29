@@ -11,12 +11,13 @@ from xml.etree import ElementTree as ET
 
 import fitz
 
-from . import models
+from . import models, ocr
 from .epub import write_epub
 from .formula import FormulaBook
 from .ingest import InputError, open_book
 from .layout import native_line, page_layout, prepare_flow
 from .layout_model import LayoutReader
+from .margins import MarginIndex
 from .outline import build_outline
 
 
@@ -193,10 +194,9 @@ def convert(source: Path, out: Path, name: str, config: dict, progress, *, layou
     warnings = []
     counts = {'vision_calls': 0, 'decision_calls': 0}
     missed, added_pages, remote_pages, attempted = [], [], [], []
-    reader = LocalReader()
+    reader = ocr.Reader(config, LocalReader())
     formulas = FormulaBook()
     font = None
-    remote_failed = False
     pages = []
     outline_pages = []
     layout_stats = []
@@ -216,8 +216,11 @@ def convert(source: Path, out: Path, name: str, config: dict, progress, *, layou
         author = (meta.get('author') or '').strip()[:300]
         existing = doc.get_toc()
         detector = LayoutReader(layout_engine, warnings)
+        index = MarginIndex()
+        pending = []
         for i, page in enumerate(doc, 1):
-            progress(10 + int(72 * (i-1) / total), f'提取文字 {i} / {total}')
+            pct = 10 + int(44 * (i-1) / total)
+            progress(pct, f'提取文字 {i} / {total}')
             native = _native(page)
             text = '\n'.join(x[0] for x in native)
             area = max(page.rect.get_area(), 1)
@@ -231,22 +234,20 @@ def convert(source: Path, out: Path, name: str, config: dict, progress, *, layou
                 if page.rotation:
                     page.remove_rotation()
                     native = _native(page)
-                progress(10 + int(72 * (i-1) / total), f'识别页面 {i} / {total}')
+                    lines = native
+                    images = page.get_image_info()
+                progress(pct, f'{ocr.NAMES["rapidocr" if reader.disabled else reader.engine]} 识别页面 {i} / {total}')
                 pix = _render(page, 2000)
                 jpeg = pix.tobytes('jpeg', jpg_quality=91)
-                rows = []
-                if 'vision' in config and not remote_failed:
+                try:
+                    rows = reader.page(jpeg, pix.width, pix.height, i, warnings)
+                except models.ModelError as error:
+                    raise InputError(str(error)) from None
+                if reader.remote and reader.events[-1]['attempted']:
                     counts['vision_calls'] += 1
                     attempted.append(i)
-                    try:
-                        rows = models.recognize(config['vision'], jpeg)
-                        if rows:
-                            remote_pages.append(i)
-                    except models.ModelError as error:
-                        remote_failed = True
-                        warnings.append(f'第 {i} 页起改用本地 OCR。{error}')
-                if not rows:
-                    rows = reader(jpeg, pix.width, pix.height)
+                    if reader.events[-1]['engine'] == 'remote':
+                        remote_pages.append(i)
                 if font is None:
                     font = fitz.Font('china-s')
                 added = _overlay(page, rows, [] if bad else native, font)
@@ -260,27 +261,43 @@ def convert(source: Path, out: Path, name: str, config: dict, progress, *, layou
                 if bad:
                     warnings.append(f'第 {i} 页原有文字疑似乱码，PDF 中仍可能保留原乱码。')
                 del pix, jpeg
-            lines = _join_titles(lines)
-            hints = _headings(lines)
             # 有 OCR 层的扫描 PDF 仍需视觉版面分割。是否需要补字与是否有图互相独立。
             scan = largest >= .72 or source.suffix.lower() == '.zip' or not native
+            progress(pct, f'分析版面 {i} / {total}')
+            detections = detector.detect(page, _render)
+            index.observe(page, lines, detections, images)
+            pending.append((lines, detections, scan, needs))
+            if i % 25 == 0:
+                fitz.TOOLS.store_shrink(75)
+
+        progress(54, '核对全书页眉、页脚和印刷页码')
+        for i, margins in enumerate(index.resolve(), 1):
+            pct = 55 + int(27 * (i-1) / total)
+            progress(pct, f'重建阅读顺序 {i} / {total}')
+            page = doc[i-1]
+            raw, detections, scan, needs = pending[i-1]
+            pending[i-1] = None
+            omitted = {item['line_index'] for item in margins if item['line_index'] is not None}
+            lines = _join_titles([line for j, line in enumerate(raw) if j not in omitted])
+            hints = _headings(lines)
             scripts = {}
             display_lines = lines
             if not scan and not needs and not any(re.search('[\ue000-\uf8ff]', t) for t, _, _ in lines):
-                display_lines = _join_titles(_native(page, scripts))
-            progress(10 + int(72 * (i-1) / total), f'分析版面 {i} / {total}')
-            detections = detector.detect(page, _render)
-            blocks, edges = page_layout(page, display_lines, hints, scripts, Path(work), i, scan,
-                                        _render, lines, detections=detections)
+                display_lines = _join_titles([line for j, line in enumerate(_native(page, scripts)) if j not in omitted])
+            blocks, _ = page_layout(page, display_lines, hints, scripts, Path(work), i, scan,
+                                    _render, lines, detections=detections, margins=margins)
             def on_formula():
-                progress(10 + int(72 * (i-1) / total), f'数学公式识别与回验 · 第 {i} 页')
+                progress(pct, f'数学公式识别与回验 · 第 {i} 页')
 
             formulas.process(blocks, i, on_formula)
             layout_stats.append({'page': i, 'text_regions': sum(d.label == 'text' and d.score >= .4 for d in detections),
-                                 'input_lines': len(lines), 'paragraphs': sum(b['kind'] == 'paragraph' for b in blocks)})
-            outline_pages.append(_outline_input(page, lines, blocks))
+                                 'input_lines': len(raw), 'margins': len(margins),
+                                 'paragraphs': sum(b['kind'] == 'paragraph' for b in blocks)})
+            candidates = {b['margin']['printed'] for b in margins if b['margin']['printed'] is not None}
+            outline_pages.append({**_outline_input(page, lines, blocks),
+                                  'printed': next(iter(candidates)) if len(candidates) == 1 else None})
             pages.append({'text': '\n'.join(x[0] for x in lines), 'headings': hints,
-                          'blocks': blocks, 'edges': edges})
+                          'blocks': blocks, 'margins': margins})
             if i % 25 == 0:
                 fitz.TOOLS.store_shrink(75)
         if remote_pages:
@@ -307,7 +324,8 @@ def convert(source: Path, out: Path, name: str, config: dict, progress, *, layou
         for n, record in enumerate(pages, 1):
             page = doc[n-1]
             recover_semantics(record['blocks'], toc=toc, page_no=n, page_rect=page.rect)
-            snapshot(out / 'semantic', page, record['blocks'], source='ocr' if n in recognized else 'pdf')
+            snapshot(out / 'semantic', page, record['blocks'], source='ocr' if n in recognized else 'pdf',
+                     margins=record['margins'])
             for block in record['blocks']:
                 roles[block['kind']] = roles.get(block['kind'], 0) + 1
         formula_report = formulas.finish(out, warnings)
@@ -322,6 +340,9 @@ def convert(source: Path, out: Path, name: str, config: dict, progress, *, layou
                     title=title, author=author, outline=toc, pages_without_text=missed,
                     epub_layout=layout, layout_engine=detector.engine, semantic_blocks=roles,
                     layout_model_pages=detector.pages, layout_pages=layout_stats,
+                    margin_items=[dict(page=n, **b['margin'], box=[round(x, 2) for x in b['box']],
+                                       kind=b['kind'], confidence=b['confidence'])
+                                  for n, p in enumerate(pages, 1) for b in p['margins']],
                     epub_regions=[{'page': n, 'kind': b['kind'],
                                    'box': [round(x, 2) for x in b['box']],
                                    'format': 'html' if b.get('rows') else 'image',
@@ -331,4 +352,5 @@ def convert(source: Path, out: Path, name: str, config: dict, progress, *, layou
                     text_pages=sum(bool(p['text']) for p in pages),
                     ocr_page_numbers=added_pages, vision_page_numbers=remote_pages,
                     vision_attempted_pages=attempted,
-                    models={role: cfg['model'] for role, cfg in config.items()}, **formula_report)
+                    models={role: cfg['model'] for role, cfg in config.items() if role in ('vision', 'decision')},
+                    **reader.report(), **formula_report)

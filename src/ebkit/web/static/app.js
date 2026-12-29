@@ -32,7 +32,7 @@ async function api(path, method = "GET", payload) {
   try {
     response = await fetch(`/api/${path}`, {
       method, headers, body: JSON.stringify(payload), cache: "no-store", mode: "same-origin",
-      redirect: "error", signal: AbortSignal.timeout(path.startsWith("test/") ? 120000 : 30000),
+      redirect: "error", signal: AbortSignal.timeout(path.startsWith("test/") ? 165000 : 30000),
     });
   } catch {
     throw new Error("无法连接服务或请求超时，请稍后重试。");
@@ -53,6 +53,11 @@ const roles = {
 const layoutModels = { "pp-doclayout-v3": "PP-DocLayoutV3", "doclayout-yolo": "DocLayout-YOLO" };
 const layoutName = engine => engine === "rules" ? "本地规则" : layoutModels[engine] || engine;
 const layoutSelect = $("#layout-engine");
+const ocrSelect = $("#ocr-engine"), testOcr = $("#test-ocr"), ocrResult = $("#ocr-result");
+const ocrNames = { rapidocr: "RapidOCR", "deepseek-ocr-2": "DeepSeek-OCR 2", "glm-ocr": "GLM-OCR", remote: "远程多模态 LLM" };
+const ocrName = id => ocrNames[id] || id;
+const legacyNote = "当前服务仅支持原有识图设置。请重启 ebkit Web 并刷新页面，以选择 OCR 引擎。";
+let probeVersion = 0;
 let settings;
 
 function showMode(data) {
@@ -60,15 +65,20 @@ function showMode(data) {
   message($("#layout-mode"), data.layout?.active ? `版面 · ${layoutName(data.layout.active)}` : "");
   const mode = $("#mode");
   const external = data.vision.enabled || data.decision.enabled;
-  const missing = !data.vision.enabled && !data.local_ocr;
-  const recognition = data.vision.enabled ? "识图模型" : missing ? "本地 OCR 不可用" : "本地 OCR";
+  const engine = data.ocr?.engines.find(item => item.id === data.ocr.engine);
+  const missing = !data.vision.enabled && !(data.ocr ? engine?.available : data.local_ocr);
+  const recognition = data.ocr ? ocrName(data.ocr.engine)
+    : data.vision.enabled ? "识图模型" : missing ? "本地 OCR 不可用" : "本地 OCR";
   mode.className = missing ? "warn" : "ready";
   mode.textContent = recognition + (data.decision.enabled ? " + 决策模型" : "");
   const notes = [];
-  if (missing) notes.push("未检测到本地中英文 OCR，请在转换扫描件前配置识图模型。");
+  if (!data.ocr) notes.push(legacyNote);
+  if (missing) notes.push(data.ocr ? `${recognition} 暂不可用，请在模型设置中检查安装状态或切换引擎。`
+    : "未检测到本地中英文 OCR，请在转换扫描件前配置识图模型。");
   if (external) {
     const content = [data.vision.enabled && "书页图片", data.decision.enabled && "候选标题与页码"];
-    notes.push(`将向已启用的模型发送${content.filter(Boolean).join("、")}，可能产生费用。`);
+    const model = data.vision.enabled && data.ocr ? `（OCR 使用 ${data.vision.model}）` : "";
+    notes.push(`将向已启用的模型发送${content.filter(Boolean).join("、")}${model}，可能产生费用。`);
   }
   message($("#model-notice"), notes.join(""));
   drop.disabled = false;
@@ -109,10 +119,103 @@ function renderLayout(layout) {
 }
 layoutSelect.addEventListener("change", () => message(settingsError));
 
+function updateSave() {
+  $("#save").disabled = testOcr.hasAttribute("aria-busy") || Boolean($("#models fieldset:disabled"));
+}
+
+function resetProbe(changed = false) {
+  // Invalidate a pending test even when the user switches away and back to the same engine.
+  probeVersion++;
+  const pending = testOcr.hasAttribute("aria-busy");
+  testOcr.removeAttribute("aria-busy");
+  testOcr.disabled = ocrSelect.selectedOptions[0]?.disabled || !ocrSelect.value;
+  ocrResult.className = "test-result";
+  ocrResult.textContent = pending && changed ? "设置已修改，将忽略上次测试结果。可重新测试当前引擎。" : "";
+  message(settingsError);
+  updateSave();
+}
+
+function selectOcr() {
+  const id = ocrSelect.value, remote = id === "remote";
+  const unavailable = !id || ocrSelect.selectedOptions[0].disabled;
+  $("#fallback-option").hidden = id === "rapidocr";
+  $("#ocr-remote").hidden = !remote;
+  $("#vision").disabled = !remote;
+  $("#ocr-info").classList.toggle("caution", remote || unavailable);
+  $("#ocr-info").textContent = remote ? "向支持图片输入和行坐标 JSON 的 OpenAI Chat 兼容接口发送缺少可用文字的书页。转换和测试都可能产生费用。"
+    : unavailable ? "所选引擎暂不可用。请查看下方安装说明，或选择其他引擎。"
+    : id === "rapidocr" ? "默认本机引擎，适合批量识别中英文扫描页。校订时也可单独选择引擎。"
+    : "本机 CPU 转录较慢。整页使用 RapidOCR 定位，未匹配的行保留原识别文字。框选取字可直接查看转录。";
+  resetProbe(true);
+}
+
+function renderOcr(ocr) {
+  $("#ocr").hidden = !ocr;
+  $("#local-mode").hidden = $("#legacy-notice").hidden = !!ocr;
+  if (!ocr) {
+    $("#local-mode").textContent = legacyNote + (settings.local_ocr ? "未启用远程识图时，默认使用本地中英文 OCR。"
+      : "本地中英文 OCR 不可用。转换扫描件前，请先启用识图模型。");
+    return;
+  }
+  const status = $("#ocr-engines");
+  status.replaceChildren();
+  ocrSelect.replaceChildren();
+  const local = ocr.engines.filter(item => item.id !== "remote");
+  for (const item of local) {
+    const option = new Option(item.name + (item.available ? "" : "（不可用）"), item.id);
+    option.disabled = !item.available;
+    ocrSelect.add(option);
+    const row = element("div", "engine-status");
+    row.append(element("strong", "", item.name), element("span", item.available ? "status" : "status failed", item.available ? "可用" : "不可用"));
+    if (item.detail) row.append(element("p", "model-info", item.detail));
+    if (!item.available && item.install) row.append(element("code", "", item.install));
+    status.append(row);
+  }
+  if (local.some(item => !item.available)) {
+    status.append(element("p", "model-info", "请在运行 ebkit 的主机上安装，完成后刷新页面。"));
+  }
+  ocrSelect.add(new Option(ocrName("remote"), "remote"));
+  ocrSelect.value = ocr.engine;
+  $("#ocr-install").open = !!ocrSelect.selectedOptions[0]?.disabled;
+  $("#ocr-fallback").checked = ocr.fallback;
+  $("#ocr-remote").replaceChildren(renderModel("vision"));
+  selectOcr();
+}
+ocrSelect.addEventListener("change", selectOcr);
+$("#ocr-remote").addEventListener("input", () => resetProbe(true));
+testOcr.addEventListener("click", async () => {
+  const engine = ocrSelect.value, body = { engine };
+  if (engine === "remote") {
+    if (!$("#vision").elements.api_url.reportValidity()) return;
+    body.vision = modelPayload("vision");
+  }
+  const version = ++probeVersion;
+  testOcr.disabled = true;
+  testOcr.setAttribute("aria-busy", "true");
+  updateSave();
+  ocrResult.className = "test-result";
+  ocrResult.textContent = `正在用 ${ocrName(engine)} 识别合成图片…`;
+  let outcome;
+  try {
+    outcome = await api("test/ocr", "POST", body);
+  } catch (error) {
+    outcome = { ok: false, message: error.message };
+  }
+  if (version !== probeVersion) return;
+  resetProbe();
+  ocrResult.className = `test-result ${outcome.ok ? "success" : "error"}`;
+  ocrResult.textContent = `${ocrName(engine)} 测试${outcome.ok ? "成功" : "失败"}。${outcome.message}`;
+});
+
 function modelPayload(role) {
   const fields = document.getElementById(role).elements;
+  const vision = role === "vision" && settings.ocr;
+  if (vision && ocrSelect.value !== "remote") {
+    const { api_url, model } = settings.vision;
+    return { enabled: false, api_url, model };
+  }
   const config = {
-    enabled: fields.enabled.checked,
+    enabled: vision ? true : fields.enabled.checked,
     api_url: fields.api_url.value.trim(),
     model: fields.model.value.trim(),
   };
@@ -149,6 +252,16 @@ function renderModel(role) {
     message(settingsError);
     updateKeyHint();
   });
+  if (role === "vision" && settings.ocr) {
+    group.setAttribute("aria-label", "远程视觉模型");
+    group.querySelector(".bar").remove();
+    group.querySelector(".model-info").remove();
+    test.remove();
+    result.remove();
+    return group;
+  }
+  if (role === "decision" && settings.ocr) group.querySelector(".model-info").textContent =
+    "独立于 OCR。启用后向远程服务发送候选标题和页码，筛选章节并确定层级。测试使用示例标题，调用可能产生费用。";
   test.addEventListener("click", async () => {
     if (!fields.api_url.reportValidity()) return;
     const config = modelPayload(role);
@@ -166,7 +279,7 @@ function renderModel(role) {
     } finally {
       group.disabled = false;
       test.textContent = "测试连接";
-      if (group.isConnected) $("#save").disabled = Boolean($("#models fieldset:disabled"));
+      if (group.isConnected) updateSave();
     }
   });
   return group;
@@ -176,9 +289,8 @@ $("#open-settings").addEventListener("click", async () => {
   if (!settings) await loadSettings();
   if (!settings) return;
   renderLayout(settings.layout);
-  $("#local-mode").textContent = settings.local_ocr ? "未启用远程识图时，默认使用本地中英文 OCR。"
-    : "本地中英文 OCR 不可用。转换扫描件前，请先启用识图模型。";
-  $("#models").replaceChildren(...Object.keys(roles).map(renderModel));
+  renderOcr(settings.ocr);
+  $("#models").replaceChildren(...(settings.ocr ? ["decision"] : Object.keys(roles)).map(renderModel));
   message(settingsError);
   $("#save").disabled = false;
   settingsDialog.showModal();
@@ -187,10 +299,15 @@ $("#open-settings").addEventListener("click", async () => {
 settingsDialog.querySelectorAll("[data-close]").forEach(button => {
   button.addEventListener("click", () => settingsDialog.close());
 });
-settingsDialog.addEventListener("close", () => $("#models").replaceChildren());
+function clearModels() {
+  $("#models").replaceChildren();
+  $("#ocr-remote").replaceChildren();
+  resetProbe();
+}
+settingsDialog.addEventListener("close", clearModels);
 window.addEventListener("pagehide", () => {
   if (settingsDialog.open) settingsDialog.close();
-  $("#models").replaceChildren();
+  clearModels();
 });
 settingsDialog.addEventListener("cancel", event => {
   if ($("#save").getAttribute("aria-busy") === "true") event.preventDefault();
@@ -200,11 +317,12 @@ $("#settings-form").addEventListener("submit", async event => {
   const save = $("#save");
   if (save.disabled) return;
   const body = { vision: modelPayload("vision"), decision: modelPayload("decision") };
+  if (settings.ocr) body.ocr = { engine: ocrSelect.value, fallback: $("#ocr-fallback").checked };
   // A previously selected model may have been removed since the last save.
   if (settings.layout && layoutSelect.selectedOptions[0]?.disabled === false) {
     body.layout = { engine: layoutSelect.value };
   }
-  const controls = settingsDialog.querySelectorAll("button, fieldset");
+  const controls = settingsDialog.querySelectorAll("button:enabled, fieldset:enabled");
   controls.forEach(control => { control.disabled = true; });
   save.setAttribute("aria-busy", "true");
   save.textContent = "正在保存…";
@@ -253,6 +371,16 @@ function describe(job) {
     const pages = report.text_pages == null ? `${report.pages} 页` : `有文字 ${report.text_pages} / ${report.pages} 页`;
     const source = report.outline_source ? `（${report.outline_source}）` : "";
     parts.push(pages, `OCR ${report.ocr_pages} 页`, `${report.bookmarks} 个书签${source}`);
+    const ocr = report.ocr_summary;
+    if (ocr?.attempted) {
+      const used = Object.entries(ocr.used).map(([id, count]) => `${ocrName(id)} ${count} 页`);
+      parts.push(`${ocrName(ocr.engine)} 尝试 ${ocr.attempted} 页`, `实际使用 ${used.join("、") || "0 页"}`);
+      const fallback = ocr.fallback_pages;
+      if (fallback.length) {
+        const pageList = fallback.length <= 5 ? `（第 ${fallback.join("、")} 页）` : "";
+        parts.push(`回退 ${fallback.length} 页${pageList}`);
+      }
+    }
     if (report.layout_engine) {
       const count = report.layout_engine !== "rules" && report.layout_model_pages != null
         ? ` ${report.layout_model_pages} 页` : "";
@@ -261,6 +389,10 @@ function describe(job) {
     const layout = report.epub_layout;
     if (layout && (layout.figure || layout.table || layout.formula || layout.inline_math)) {
       parts.push(`EPUB 插图 ${layout.figure}、表格 ${layout.table}、公式 ${layout.formula + layout.inline_math}`);
+    }
+    // Earlier reports have a margins total without a breakdown by role.
+    if (layout?.margins > 0 && [layout.headers, layout.footers, layout.page_numbers].every(Number.isInteger)) {
+      parts.push(`EPUB 已排除 ${layout.margins} 项（页眉 ${layout.headers}、页脚 ${layout.footers}、页码 ${layout.page_numbers}）`);
     }
     if (report.formula_summary?.total) {
       const summary = report.formula_summary;

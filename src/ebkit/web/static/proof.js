@@ -10,11 +10,27 @@ const isImage = block => ["figure", "table", "formula"].includes(block.kind);
 const hasTable = block => block.kind === "table" && block.rows?.length;
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
 const number = i => String(i + 1).padStart(2, "0");
-const label = (i, b) => `${number(i)} ${kinds[b.kind]}`;
+const marginNames = { header: "页眉", footer: "页脚", page_number: "页码" };
+function marginRole(b) {
+  const role = b.margin?.role || b.source;
+  return Object.hasOwn(marginNames, role) ? role : null;
+}
+const label = (i, b) => `${number(i)} ${marginNames[marginRole(b)] || kinds[b.kind]}`;
 const tone = b => b.excluded ? "omit-color" : isImage(b) ? "figure-color" : b.kind === "heading" ? "heading-color" : "body-color";
 let book, draft, baseline, current = 0, busy = false, conflict = false, zoom = 1;
 let drawing = false, drag, typing, retryAction, exporting = false, exportResult;
 const undoStack = [], bindings = new Map();
+const boxForm = $("#box-form"), boxFields = [...boxForm.querySelectorAll("input")];
+const boxNotes = new WeakMap();
+const recognition = new Map();
+const lookupBlock = id => draft?.blocks.find(b => b.id === id);
+const autoOcr = createRegionOcr({
+  lookup: lookupBlock, notify: recognitionState, accept: acceptRecognition,
+  api: (action, body, signal) => action === "settings" ? api("/api/settings", "GET", undefined, signal) :
+    api(`/pages/${draft.page}/${action}`, "POST", body, signal)
+});
+const newId = () => crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint8Array(16)),
+  byte => byte.toString(16).padStart(2, "0")).join("");
 
 function el(tag, className = "", text = "") {
   const node = document.createElement(tag);
@@ -72,16 +88,24 @@ function ask(title, reason, accept, discard = false) {
   return new Promise(resolve => modal.addEventListener("close", () => resolve(modal.returnValue), { once: true }));
 }
 
-async function api(path = "", method = "GET", data) {
+async function api(path = "", method = "GET", data, cancelSignal) {
   let response;
+  const settings = path === "/api/settings";
+  const extracting = path.endsWith("/extract");
   try {
-    response = await fetch(base + path, { method, mode: "same-origin", redirect: "error", cache: "no-store",
+    const timeout = AbortSignal.timeout(extracting ? 165000 : 60000);
+    const signal = cancelSignal && AbortSignal.any ? AbortSignal.any([timeout, cancelSignal]) : timeout;
+    response = await fetch(settings ? path : base + path, { method, mode: "same-origin", redirect: "error", cache: "no-store",
       headers: data ? { "X-Ebkit": "1", "Content-Type": "application/json" } : {},
-      signal: AbortSignal.timeout(60000), body: JSON.stringify(data) });
+      signal, body: JSON.stringify(data) });
   } catch { throw new Error("连接服务失败或请求超时，请稍后重试。"); }
   const result = await response.json().catch(() => null);
+  // Extraction checks the OCR settings revision, independently of the edited book.
+  if (response.status === 409 && extracting && data?.mode === "ocr") {
+    throw new Error("模型设置已变更。请重新读取 OCR 设置，确认引擎后再试。当前修改已保留。", { cause: "settings" });
+  }
   // Exporting another revision can temporarily occupy the worker without invalidating the draft.
-  if (response.status === 409 && !(path === "/export" && result?.detail?.includes("仍在导出"))) conflict = true;
+  if (response.status === 409 && !cancelSignal && !settings && !extracting && !(path === "/export" && result?.detail?.includes("仍在导出"))) conflict = true;
   if (!response.ok || !result) throw new Error(result?.detail || `服务异常（HTTP ${response.status}）`);
   return result;
 }
@@ -110,9 +134,9 @@ function update() {
   for (const id of ["metadata", "reviewed", "export"]) $("#" + id).disabled = disabled;
   $("#save").disabled = disabled || conflict || !changed;
   $("#reset").disabled = conflict;
-  $("#undo").disabled = !undoStack.length;
+  $("#undo").disabled = $("#undo-box").disabled = !undoStack.length;
   $("#state").classList.toggle("dirty", changed || conflict);
-  $("#state").textContent = conflict ? "版本冲突" : busy ? "处理中…" : !draft ? "未载入" :
+  $("#state").textContent = conflict ? "版本冲突" : busy && !$("#skip-ocr").hidden ? "正在等待识别…" : busy ? "处理中…" : !draft ? "未载入" :
     changed ? "有未保存的修改" : `已保存 · 版本 ${book.revision}`;
   if (!draft) return;
   $("#reviewed").checked = draft.reviewed;
@@ -137,7 +161,9 @@ function update() {
   jump.onclick = () => navigate(pending);
 }
 
-function install(meta, page) {
+function install(meta, page, preserveFeedback = false) {
+  autoOcr.clear();
+  if (!preserveFeedback) recognition.clear();
   book = meta;
   // Keep binary previews and MathML out of snapshots, undo history and PUT requests.
   for (const block of page.blocks) {
@@ -163,15 +189,15 @@ function loadImage() {
   $("#image-state").hidden = false;
   $("#image-state span").textContent = "正在载入原页…";
   $("#reload-image").hidden = true;
-  $("#draw").disabled = true;
+  boxTools();
   scan.alt = `第 ${draft.page} 页原图`;
   scan.src = `${base}/pages/${draft.page}/image`;
 }
 scan.onload = () => {
   paper.hidden = false;
   $("#image-state").hidden = true;
-  $("#draw").disabled = false;
   fit();
+  boxTools();
 };
 scan.onerror = () => {
   $("#image-state span").textContent = "原页图像加载失败，仍可校订文字。";
@@ -181,6 +207,7 @@ $("#reload-image").onclick = loadImage;
 
 async function load(page) {
   if (busy) return;
+  autoOcr.clear();
   busy = true;
   update();
   showError();
@@ -195,7 +222,7 @@ async function load(page) {
       conflict = true;
       throw new Error("书页与书目信息版本不一致。");
     }
-    current = 0;
+    current = Math.max(0, content.blocks.findIndex(b => !b.excluded || !marginRole(b)));
     zoom = 1;
     setDrawing(false);
     install(meta, content);
@@ -246,6 +273,12 @@ function writeText(input, target) {
   if (target.text === input.value) return;
   if (typing !== input) checkpoint();
   typing = input;
+  if (target.kind) {
+    target.text_edited = true;
+    clearRecognition(target);
+    boxNotes.delete(target);
+    boxTools();
+  }
   const tokensChanged = target.kind && formulaTokens(target.text).join("") !== formulaTokens(input.value).join("");
   target.text = input.value;
   if (tokensChanged) {
@@ -254,7 +287,9 @@ function writeText(input, target) {
   }
 }
 function commit() {
-  endDrag();
+  endDrag(true);
+  if (!boxForm.hidden) finishPrecision(false);
+  if (drawing) setDrawing(false);
   if (document.activeElement instanceof HTMLTextAreaElement) document.activeElement.blur();
   for (const [input, target] of bindings) writeText(input, target);
   typing = null;
@@ -269,15 +304,20 @@ function change(action, focus = false) {
 }
 function undo() {
   if (!undoStack.length || busy) return;
+  const fromRegion = document.activeElement.closest(".region, .block");
+  endDrag(true);
+  setDrawing(false);
   if (!conflict && !retryAction) showError();
   const last = undoStack.pop();
   draft = JSON.parse(last.data);
+  for (const id of recognition.keys()) if (!autoOcr.has(id)) recognition.delete(id);
   current = last.index;
   typing = null;
   render();
   reveal(list.children[current]);
+  if (fromRegion) (regions.offsetWidth ? regions : list).children[current]?.focus({preventScroll:true});
 }
-$("#undo").onclick = undo;
+$("#undo").onclick = $("#undo-box").onclick = undo;
 $("#reviewed").onchange = event => {
   checkpoint();
   draft.reviewed = event.target.checked;
@@ -286,7 +326,7 @@ $("#reviewed").onchange = event => {
 
 const formulaTokens = text => text.match(/⟦公式\d+⟧/g) || [];
 function formulas(data) {
-  return data.blocks.flatMap(b => formulaTokens(b.text)).sort().join("");
+  return data.blocks.flatMap(b => formulaTokens(b.text)).concat(data.removedTokens || []).sort().join("");
 }
 // Retain detached metadata while a token is being cut and pasted between paragraphs.
 function alignInlineFormulas() {
@@ -300,7 +340,24 @@ function alignInlineFormulas() {
 }
 async function save(reset = false) {
   if (busy || conflict || !draft) return false;
+  if (!reset && !boxForm.hidden) {
+    if (!precisionValue()) { boxFields[0].focus(); return false; }
+    finishPrecision(true);
+  }
   commit();
+  if (reset) autoOcr.clear();
+  else if (autoOcr.size) {
+    busy = true;
+    $("#skip-ocr").hidden = $("#export-skip-ocr").hidden = false;
+    if (exportDialog.open) $("#export-message").textContent = `等待 ${autoOcr.size} 个区域识别完成后保存并导出…`;
+    update();
+    try { await autoOcr.flush(); }
+    finally {
+      busy = false;
+      $("#skip-ocr").hidden = $("#export-skip-ocr").hidden = true;
+      update();
+    }
+  }
   if (!reset && !dirty()) return true;
   const empty = draft.blocks.findIndex(b => !isImage(b) && !b.excluded && !b.text.trim());
   if (!reset && empty !== -1) {
@@ -324,10 +381,11 @@ async function save(reset = false) {
   update();
   try {
     const { revision } = book;
-    const { title, author, toc } = draft;
+    const { title, author, toc, page, blocks, reviewed } = draft;
     const result = reset ? await api("/reset", "POST", { page: draft.page, revision }) :
-      await api("", "PUT", { revision, ...draft });
-    install(result, { page: draft.page, blocks: result.blocks, reviewed: result.reviewed_pages.includes(draft.page) });
+      await api("", "PUT", { revision, page, blocks, reviewed, title, author, toc });
+    for (const [id, state] of recognition) if (state.phase === "done") recognition.delete(id);
+    install(result, { page, blocks: result.blocks, reviewed: result.reviewed_pages.includes(page) }, !reset);
     // Reset only this page. Keep pending book-wide edits in the local draft.
     if (reset) Object.assign(draft, { title, author, toc });
     return true;
@@ -340,6 +398,7 @@ async function save(reset = false) {
   }
 }
 $("#save").onclick = () => save();
+$("#skip-ocr").onclick = $("#export-skip-ocr").onclick = () => autoOcr.clear();
 $("#reset").onclick = async () => {
   commit();
   const reason = "将立即恢复本页的原始识别结果，清除本页校订。书目和目录修改会保留。";
@@ -367,13 +426,13 @@ function field(target, name, css = "") {
   return input;
 }
 function createBlock(kind, box) {
-  return { id: crypto.randomUUID(), kind, text: "", box, level: 1, excluded: false, break_before: true };
+  return { id: newId(), kind, text: "", box, level: 1, excluded: false, break_before: true };
 }
-function insert(block) {
+function insert(block, focus = !isImage(block)) {
   change(() => {
     current = Math.min(current + 1, draft.blocks.length);
     draft.blocks.splice(current, 0, block);
-  }, !isImage(block));
+  }, focus);
 }
 $("#add").onclick = () => {
   const b = draft.blocks[current];
@@ -386,30 +445,209 @@ function moveButtons(i, length, move, remove) {
   down.disabled = i === length - 1;
   return [up, down, button("删除", remove, "trash")];
 }
+function removeBlock(block, fromKeyboard = false) {
+  const i = draft.blocks.indexOf(block);
+  if (i < 0 || busy || conflict) return;
+  clearRecognition(block);
+  change(() => {
+    // Removing a complete region is intentional. Edits that break a token inside
+    // a retained paragraph must still be rejected when saving.
+    const tokens = formulaTokens(block.text);
+    if (tokens.length) draft.removedTokens = [...(draft.removedTokens || []), ...tokens];
+    draft.blocks.splice(i, 1);
+    current = Math.min(i, Math.max(0, draft.blocks.length - 1));
+  });
+  if (fromKeyboard) {
+    const next = regions.offsetWidth ? regions.children[current] : list.children[current];
+    next?.focus({preventScroll: true});
+    reveal(next);
+  }
+}
+
+const recognitionKey = b => JSON.stringify([b.kind, b.box, b.text]);
+function clearRecognition(block) {
+  autoOcr.cancel(block.id);
+  if (recognition.has(block.id)) recognitionState(block.id, null);
+}
+function recognitionState(id, state) {
+  const block = lookupBlock(id);
+  if (state && block) recognition.set(id, {...state, key: recognitionKey(block)});
+  else recognition.delete(id);
+  if (!block) return;
+  const index = draft.blocks.indexOf(block), card = list.children[index];
+  regions.children[index]?.toggleAttribute("data-pending", ["reading", "waiting"].includes(state?.phase));
+  if (card) renderRecognition(card, block);
+  if (index === current && !drag) boxTools();
+}
+function renderRecognition(card, block) {
+  card.querySelector(".recognition")?.remove();
+  const state = recognition.get(block.id);
+  if (!state) return;
+  const pane = el("div", "recognition"), bar = el("div", "tools");
+  const status = el("span", "", state.message);
+  status.setAttribute("role", "status");
+  pane.dataset.phase = state.phase;
+  bar.append(status);
+  pane.append(bar);
+  const dismiss = () => clearRecognition(block);
+  if (state.candidate) {
+    const marked = /⟦(?:公式|上标|下标)/.test(block.text);
+    const apply = button(marked ? "插入下方" : isImage(block) ? "用作说明" : "采用新文字", () => {
+      if (state.key !== recognitionKey(block)) return;
+      dismiss();
+      current = draft.blocks.indexOf(block);
+      if (marked) insert({...createBlock("paragraph", [...block.box]), text: state.candidate, text_edited: true});
+      else change(() => { block.text = state.candidate; block.text_edited = true; });
+    });
+    bar.append(apply);
+    pane.append(el("pre", "", state.candidate));
+  }
+  if (state.phase === "error" && autoOcr.enabled) {
+    bar.append(button("重试", () => autoOcr.schedule(block, true)));
+  }
+  bar.append(button(["waiting", "reading"].includes(state.phase) ? "取消识别" : state.candidate ? "保留原文" : "关闭", dismiss));
+  card.append(pane);
+}
+function acceptRecognition(b, result, engine) {
+  const index = draft.blocks.indexOf(b), card = list.children[index];
+  if (!card || conflict) return;
+  if (b.kind === "formula") {
+    if (!result.latex || result.latex.length > 2000 || !["review", "verified"].includes(result.status)) {
+      recognitionState(b.id, {phase:"error", message: result.reason || "公式未识别，请调整区域或手工校订。"});
+      return;
+    }
+    const {latex, status, score, reason} = result;
+    checkpoint();
+    b.formula = {latex, status, score, reason, mode: "auto"};
+    card.querySelector(".formula-info")?.replaceWith(formulaControls(b));
+    recognitionState(b.id, {phase:"done", message:"已按新选框识别公式，请核对 LaTeX。"});
+    update();
+    return;
+  }
+  const text = result.text?.trim();
+  if (!text || /⟦(?:公式|上标|下标)/.test(text)) {
+    recognitionState(b.id, {phase:"error", message:`${engine} 未返回可用文字，已保留原内容。`});
+    return;
+  }
+  const input = card.querySelector(":scope > textarea");
+  const note = result.warning ? ` ${result.warning}` : "";
+  if (text === b.text) {
+    recognitionState(b.id, {phase:"done", message:`${engine} 已识别，文字未变化。${note}`});
+  } else if (isImage(b) || b.text_edited || /⟦(?:公式|上标|下标)/.test(b.text) || input === document.activeElement) {
+    recognitionState(b.id, {phase:"review", message:`${engine} 返回了新文字，原内容已保留。${note}`, candidate:text});
+  } else {
+    checkpoint();
+    b.text = input.value = text;
+    b.text_edited = false;
+    resizeText(input);
+    const preview = card.querySelector(".margin-preview");
+    if (preview) preview.textContent = text;
+    recognitionState(b.id, {phase:"done", message:`${engine} 已更新文字，可撤销。${note}`});
+    update();
+  }
+}
+
+function locateMargin(i) {
+  $("#boxes").checked = true;
+  setDrawing(false);
+  activate(i, "editor");
+  reveal(list.children[i]);
+}
+function marginTools() {
+  const items = draft.blocks.filter(marginRole);
+  $("#margin-tools").hidden = !items.length;
+  if (!items.length) return;
+  const excluded = items.filter(b => b.excluded).length;
+  const names = [...new Set(items.map(b => marginNames[marginRole(b)]))].join("、");
+  $("#margin-count").textContent = `${names} · 已排除 ${excluded}/${items.length}`;
+  const next = $("#margin-next"), keep = $("#margin-keep"), omit = $("#margin-exclude");
+  next.title = `依次定位本页的${names}`;
+  next.setAttribute("aria-label", next.title);
+  next.onclick = () => {
+    const index = items.indexOf(draft.blocks[current]);
+    locateMargin(draft.blocks.indexOf(items[(index + 1) % items.length]));
+  };
+  keep.disabled = !excluded;
+  omit.disabled = excluded === items.length;
+  function setExcluded(value) {
+    change(() => { for (const b of items) b.excluded = value; });
+    (value ? keep : omit).focus({ preventScroll: true });
+  }
+  keep.onclick = () => setExcluded(false);
+  omit.onclick = () => setExcluded(true);
+}
+function marginInfo(b, i) {
+  const info = el("div", "tools margin-info"), meta = b.margin;
+  const details = [];
+  if (meta?.side) details.push(meta.side === "top" ? "页顶" : "页底");
+  if (Number.isFinite(meta?.printed)) details.push(`印刷页码 ${meta.printed}`);
+  if (meta?.reason) details.push(meta.reason);
+  if (meta?.hits > 0) details.push(`出现于 ${meta.hits} 页`);
+  const reason = el("p", "margin-reason", details.join(" · "));
+  reason.hidden = !details.length;
+  const locate = button("", () => locateMargin(i));
+  locate.classList.add("plain", "margin-locate");
+  locate.title = `定位${label(i, b)}${details.length ? " · " + reason.textContent : ""}`;
+  locate.setAttribute("aria-label", `定位${label(i, b)}`);
+  if (details.length) {
+    reason.id = `margin-reason-${i}`;
+    locate.setAttribute("aria-describedby", reason.id);
+  }
+  locate.append(el("strong", "", label(i, b)), el("span", "margin-preview", b.text || kinds[b.kind]));
+  const action = b.excluded ? "保留" : "排除";
+  const toggle = button(action, () => {
+    change(() => { b.excluded = !b.excluded; });
+    list.children[i].querySelector(".margin-toggle").focus({ preventScroll: true });
+  });
+  toggle.classList.add("margin-toggle");
+  toggle.setAttribute("aria-label", `${action}${label(i, b)}`);
+  toggle.title = b.excluded ? "在 EPUB 中保留此项" : "仅从 EPUB 排除，PDF 保留原页";
+  info.append(locate, el("span", "margin-state", b.excluded ? "已排除" : "已保留"), toggle);
+  return [info, reason];
+}
 function makeBlock(b, i) {
   const card = el("article", `block ${tone(b)}`);
   card.setAttribute("aria-label", label(i, b));
+  card.tabIndex = -1;
+  card.setAttribute("aria-keyshortcuts", "Delete");
+  const role = marginRole(b);
+  if (role) {
+    card.dataset.margin = role;
+    card.append(...marginInfo(b, i));
+  }
   const top = el("div", "tools");
   const kind = select(`第 ${i + 1} 块类型`, kinds, b.kind);
   kind.className = "kind";
-  kind.onchange = () => change(() => {
-    b.kind = kind.value;
-    if (b.kind !== "formula") delete b.formula;
-    if (b.kind === "heading") b.level ||= 1;
-  });
-  top.append(el("span", "index", number(i)), kind);
+  kind.onchange = () => {
+    if (kind.value === b.kind) return;
+    change(() => {
+      current = i;
+      boxNotes.delete(b);
+      b.kind = kind.value;
+      if (b.kind !== "formula") delete b.formula;
+      if (b.kind === "heading") b.level ||= 1;
+    });
+    autoOcr.schedule(b);
+    list.children[i].focus({preventScroll: true});
+  };
+  if (!role) top.append(el("span", "index", number(i)));
+  top.append(kind);
   if (b.kind === "heading") {
     const level = select("标题级别", levels, b.level);
     level.onchange = () => change(() => { b.level = Number(level.value); });
     top.append(level);
   }
-  const exclude = check("排除", b.excluded, value => change(() => { b.excluded = value; }));
-  exclude.classList.add("exclude");
-  top.append(exclude, ...moveButtons(i, draft.blocks.length, dest => change(() => {
+  if (!role) {
+    const exclude = check("排除", b.excluded, value => change(() => { b.excluded = value; }));
+    exclude.classList.add("exclude");
+    top.append(exclude);
+  }
+  top.append(...moveButtons(i, draft.blocks.length, dest => change(() => {
     draft.blocks.splice(i, 1);
     draft.blocks.splice(dest, 0, b);
     current = dest;
-  }), () => change(() => { draft.blocks.splice(i, 1); })));
+  }), () => removeBlock(b)));
+  top.querySelector(".remove").title = "删除选区 (Delete)";
   card.append(top);
   if (hasTable(b)) {
     const info = el("div", "bar table-info");
@@ -438,6 +676,7 @@ function makeBlock(b, i) {
   input.placeholder = isImage(b) ? "简述图表或公式的内容…" : "输入文字…";
   card.append(input);
   inlineControls(card, b);
+  renderRecognition(card, b);
   // A move or delete can replace the card before its button click bubbles up.
   const highlight = () => { if (card.isConnected) activate(i, "editor"); };
   card.addEventListener("focusin", highlight);
@@ -454,7 +693,11 @@ function split(b) {
     return;
   }
   change(() => {
-    const second = { ...b, id: crypto.randomUUID(), text: b.text.slice(pos), break_before: true };
+    const second = { ...b, id: newId(), text: b.text.slice(pos), break_before: true, text_edited: true };
+    if (marginRole(b)) {
+      delete second.margin;
+      second.source = "manual";
+    }
     const [x, y, right, bottom] = b.box;
     if (bottom - y > 1) {
       const mid = clamp(Math.round(y + (bottom - y) * pos / b.text.length), y + 1, bottom - 1);
@@ -462,6 +705,7 @@ function split(b) {
       b.box = [x, y, right, mid];
     }
     b.text = b.text.slice(0, pos);
+    b.text_edited = true;
     delete second.inline_formulas;
     draft.blocks.splice(++current, 0, second);
     alignInlineFormulas();
@@ -471,6 +715,7 @@ function merge(b, next) {
   change(() => {
     const space = /[a-z\d]$/i.test(b.text) && /^[a-z\d]/i.test(next.text) ? " " : "";
     b.text += space + next.text;
+    b.text_edited = true;
     b.box = b.box.map((v, i) => (i < 2 ? Math.min : Math.max)(v, next.box[i]));
     if (next.inline_formulas?.length) b.inline_formulas = [...(b.inline_formulas || []), ...next.inline_formulas];
     draft.blocks.splice(current + 1, 1);
@@ -507,6 +752,7 @@ function inlineControls(card, b) {
 // Only the explicit choice below enters the draft. Keep previews and MathML local to this dialog.
 function editFormula(target, inline, trigger) {
   commit();
+  if (!inline) clearRecognition(target);
   const source = $("#formula-source"), rendered = $("#formula-rendered"), message = $("#formula-message");
   const content = formulaDialog.querySelector(".dialog-content");
   const recognize = $("#formula-recognize"), renderButton = $("#formula-render"), apply = $("#formula-apply");
@@ -658,70 +904,172 @@ function editFormula(target, inline, trigger) {
 }
 
 const extractDialog = $("#extract-dialog");
-function extractText(b) {
+function extractText(b, readNow = false) {
   commit();
+  clearRecognition(b);
   const input = $("#extracted"), msg = $("#extract-message"), apply = $("#apply-text");
-  const buttons = [$("#read-layer"), $("#read-ocr")];
+  const layer = $("#read-layer"), ocr = $("#read-ocr"), engine = $("#extract-engine");
+  const info = $("#extract-info"), reload = $("#reload-ocr");
+  const token = newId();
+  extractDialog.dataset.request = token;
+  const currentDialog = () => extractDialog.open && extractDialog.dataset.request === token;
+  let settings, reading = false;
   const guarded = /⟦公式\d+⟧/.test(b.text) || hasTable(b) || !!b.formula;
   input.value = "";
   apply.disabled = true;
   apply.textContent = guarded ? "在下方插入正文" : isImage(b) ? "替换为正文" : "替换本块文字";
+  msg.className = "";
   msg.textContent = "请选择提取方式。确认前不会改变原内容。";
-  input.disabled = false;
-  input.oninput = () => { apply.disabled = !input.value.trim(); };
-  buttons.forEach((btn, i) => {
-    btn.disabled = false;
-    btn.onclick = async () => {
-      const token = crypto.randomUUID();
-      extractDialog.dataset.request = token;
-      buttons.forEach(x => { x.disabled = true; });
-      apply.disabled = input.disabled = true;
-      msg.textContent = "正在本机提取…";
-      try {
-        const res = await api(`/pages/${draft.page}/extract`, "POST", {box: b.box, mode: i ? "ocr" : "pdf"});
-        if (extractDialog.dataset.request !== token) return;
-        input.value = res.text;
-        msg.textContent = res.text ? "请核对识别结果，可修改后再应用。" : "没有提取到文字，请换一种方式或调整选框。";
-      } catch (error) {
-        if (extractDialog.dataset.request === token) msg.textContent = error.message;
-      } finally {
-        if (extractDialog.dataset.request === token) {
-          buttons.forEach(x => { x.disabled = false; });
-          input.disabled = false;
-          input.oninput();
-        }
+  const name = id => settings?.ocr?.engines.find(item => item.id === id)?.name || id;
+  function controls() {
+    layer.disabled = input.disabled = reload.disabled = reading;
+    engine.disabled = reading || !settings;
+    ocr.disabled = reading || !settings || (settings.ocr && (!engine.value || engine.selectedOptions[0].disabled));
+    apply.disabled = reading || !input.value.trim();
+  }
+  function selectEngine() {
+    const remote = engine.value === "remote";
+    const unavailable = !engine.value || engine.selectedOptions[0].disabled;
+    ocr.textContent = remote ? "远程 OCR" : "本地 OCR";
+    info.className = remote || unavailable ? "hint caution" : "hint";
+    info.textContent = remote ? `确认后仅发送选框内的图像到 ${settings.vision.api_url}，使用 ${settings.vision.model}，可能产生费用。`
+      : unavailable ? "该引擎不可用。请在工作台的模型设置中查看安装说明，或改选其他引擎。"
+      : "读取文字层和本地 OCR 均在本机完成。";
+    controls();
+  }
+  async function loadEngines() {
+    const retry = !reload.hidden;
+    settings = null;
+    reload.hidden = engine.hidden = true;
+    engine.replaceChildren();
+    ocr.textContent = "本地 OCR";
+    info.className = "hint";
+    info.textContent = "正在读取 OCR 设置…";
+    controls();
+    try {
+      const data = await api("/api/settings");
+      if (!currentDialog()) return;
+      settings = data;
+      if (retry && !reading) {
+        msg.className = "";
+        msg.textContent = "已重新读取设置，请确认引擎后再取字。";
       }
-    };
-  });
+      if (!data.ocr) {
+        info.className = "hint caution";
+        info.textContent = "当前服务仅支持本地 OCR 取字。请重启 ebkit Web 并刷新页面，以选择 OCR 引擎。";
+        controls();
+        return;
+      }
+      for (const item of data.ocr.engines) {
+        if (item.id === "remote") continue;
+        const option = new Option(item.name + (item.available ? "" : "（不可用）"), item.id);
+        option.disabled = !item.available;
+        engine.add(option);
+      }
+      if (data.vision.enabled) engine.add(new Option("远程多模态 LLM", "remote"));
+      engine.value = data.ocr.engine === "remote" ? "rapidocr" : data.ocr.engine;
+      engine.hidden = false;
+      selectEngine();
+    } catch (error) {
+      if (!currentDialog()) return;
+      info.className = "hint error";
+      info.textContent = `无法读取 OCR 设置。${error.message}仍可读取 PDF 文字层。`;
+      reload.hidden = false;
+    }
+  }
+  async function read(mode) {
+    const body = { box: b.box, mode };
+    if (mode === "ocr" && settings.ocr) {
+      const selected = engine.value, remote = selected === "remote";
+      if (remote) {
+        const { enabled, api_url, model } = settings.vision;
+        if (!enabled) return;
+        const answer = await ask("发送选区进行远程识别？",
+          `本次仅将选框内的图像发送至 ${api_url}，由 ${model} 识别，可能产生费用。`, "确认发送");
+        if (answer !== "yes" || !currentDialog()) return;
+      }
+      Object.assign(body, { engine: selected, revision: settings.revision, confirm_remote: remote });
+    }
+    reading = true;
+    controls();
+    msg.className = "";
+    msg.textContent = body.confirm_remote ? "正在远程识别选区…" : "正在本机提取…";
+    try {
+      const res = await api(`/pages/${draft.page}/extract`, "POST", body);
+      if (!currentDialog()) return;
+      const actual = res.engine ? name(res.engine) : "";
+      const found = !!res.text?.trim();
+      if (found) input.value = res.text;
+      msg.className = res.warning || !found ? "caution" : "";
+      const hint = found ? "请核对识别结果，可修改后再应用。"
+        : `未提取到文字。${input.value ? "已保留原预览。" : "请换一种方式或调整选框。"}`;
+      msg.textContent = [actual, res.warning, hint].filter(Boolean).join(" · ");
+    } catch (error) {
+      if (!currentDialog()) return;
+      msg.className = "error";
+      msg.textContent = error.message;
+      if (error.cause === "settings") {
+        settings = null;
+        info.textContent = "";
+        reload.hidden = false;
+      }
+    } finally {
+      if (currentDialog()) {
+        reading = false;
+        controls();
+      }
+    }
+  }
+  input.oninput = controls;
+  engine.onchange = selectEngine;
+  reload.onclick = loadEngines;
+  layer.onclick = () => read("pdf");
+  ocr.onclick = () => read("ocr");
   apply.onclick = () => {
     const text = input.value.trim();
     if (!text) return;
     extractDialog.close();
-    if (guarded) insert({...createBlock("paragraph", [...b.box]), text});
+    if (guarded) insert({...createBlock("paragraph", [...b.box]), text, text_edited:true});
     else change(() => {
       if (isImage(b)) { b.kind = "paragraph"; delete b.rows; }
+      boxNotes.delete(b);
       b.text = text;
+      b.text_edited = true;
       b.excluded = false;
     }, true);
     view("editing");
   };
-  extractDialog.onclose = () => { delete extractDialog.dataset.request; };
+  reload.hidden = true;
   extractDialog.showModal();
+  loadEngines();
+  if (readNow) layer.click();
 }
 function tools() {
   const b = draft.blocks[current], next = draft.blocks[current + 1];
   selection.replaceChildren();
   if (!b) { selection.textContent = "可添加段落，或在原页上画框。"; return; }
   selection.append(el("strong", "", label(current, b)));
+  const adjust = button("调整选框", () => {
+    $("#boxes").checked = true;
+    setDrawing(false);
+    view("original");
+    regions.children[current]?.focus({ preventScroll: true });
+  });
+  adjust.id = "adjust-box";
+  selection.append(adjust);
   selection.append(button("提取文字", () => extractText(b)));
   if (isImage(b)) {
-    selection.append(el("span", "hint", hasTable(b) ? "结构表格按单元格文字导出" : "在原页拖动图框或四角调整区域"));
+    selection.append(el("span", "hint", hasTable(b) ? "结构表格按单元格文字导出" : "按选框裁切原图"));
     return;
   }
   if (b.kind === "heading") selection.append(button("添加书签", () => openBook(b)));
   else {
     const join = button("合并下段", () => merge(b, next));
     join.disabled = !next || isImage(next) || next.kind === "heading" || next.excluded !== b.excluded;
+    if (next && marginRole(b) !== marginRole(next)) {
+      join.disabled = true;
+      join.title = "页眉、页脚、页码与正文需分开保留或排除";
+    }
     selection.append(button("拆分", () => split(b)), join);
   }
   const force = check("强制分段", b.break_before, value => {
@@ -736,6 +1084,10 @@ function reveal(node) {
   if (node?.offsetWidth) node.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 function activate(index, from) {
+  if (index !== current || from === "editor") {
+    if (!boxForm.hidden) finishPrecision(false);
+    if (drawing === "replace") setDrawing(false);
+  }
   if (index !== current || !from) {
     for (const group of [list, regions]) {
       group.children[current]?.classList.remove("active");
@@ -743,16 +1095,29 @@ function activate(index, from) {
     }
     current = index;
     tools();
+    boxTools();
+    const card = list.children[index];
+    if (card?.dataset.margin) {
+      // Keep a visited card open so clicking the following block doesn't move its controls mid-click.
+      card.classList.add("expanded");
+      if (from) for (const input of card.querySelectorAll("textarea")) resizeText(input);
+    }
   }
   if (from === "editor") reveal(regions.children[index]);
   if (from === "image") reveal(list.children[index]);
 }
 function render() {
+  autoOcr.reconcile();
+  for (const [id, state] of recognition) {
+    const block = lookupBlock(id);
+    if (!block || block.excluded || state.key !== recognitionKey(block)) recognition.delete(id);
+  }
   bindings.clear();
   current = clamp(current, 0, Math.max(0, draft.blocks.length - 1));
   list.replaceChildren(...draft.blocks.map(makeBlock));
-  if (!draft.blocks.length) list.append(el("div", "placeholder", "本页暂无内容。添加段落，或在原页画框添加图表。"));
+  if (!draft.blocks.length) list.append(el("div", "placeholder", "本页暂无内容。可在原页新建区域，或直接添加段落。"));
   $("#block-count").textContent = draft.blocks.length;
+  marginTools();
   renderBoxes();
   activate(current);
   for (const input of bindings.keys()) resizeText(input);
@@ -769,8 +1134,13 @@ function fit() {
   $("#fit").textContent = `${Math.round(zoom * 100)}%`;
   $("#smaller").disabled = zoom <= .5;
   $("#larger").disabled = zoom >= 4;
+  const size = paper.getBoundingClientRect();
+  for (const node of regions.querySelectorAll(".region[data-index]")) {
+    sizeHandles(node, draft.blocks[node.dataset.index].box, size);
+  }
 }
 function zoomTo(value) {
+  endDrag(true);
   zoom = clamp(value, .5, 4);
   fit();
   reveal(regions.children[current]);
@@ -786,16 +1156,23 @@ new ResizeObserver(() => {
 function view(id) {
   desk.dataset.view = id;
   for (const key of ["original", "editing"]) $("#" + key).setAttribute("aria-pressed", key === id);
-  if (id === "editing") setDrawing(false);
+  if (id === "editing") { endDrag(true); setDrawing(false); }
+  else fit();
   requestAnimationFrame(() => reveal((id === "original" ? regions : list).children[current]));
 }
 $("#original").onclick = () => view("original");
 $("#editing").onclick = () => view("editing");
-function position(node, [x, y, right, bottom]) {
+function sizeHandles(node, [x, y, right, bottom], size) {
+  node.classList.toggle("short", (bottom - y) * size.height / 1000 < 36);
+  node.classList.toggle("narrow", (right - x) * size.width / 1000 < 36);
+  node.classList.toggle("close-left", x * size.width / 1000 < 30);
+}
+function position(node, [x, y, right, bottom], size = paper.getBoundingClientRect()) {
   node.style.left = `${x / 10}%`;
   node.style.top = `${y / 10}%`;
   node.style.width = `${(right - x) / 10}%`;
   node.style.height = `${(bottom - y) / 10}%`;
+  sizeHandles(node, [x, y, right, bottom], size);
 }
 function moveBox([x, y, r, b], dx, dy, handle) {
   if (!handle) {
@@ -803,108 +1180,249 @@ function moveBox([x, y, r, b], dx, dy, handle) {
     dy = clamp(dy, -y, 1000 - b);
     return [x + dx, y + dy, r + dx, b + dy];
   }
-  if (handle.includes("w")) x = clamp(x + dx, 0, r - 1);
-  if (handle.includes("e")) r = clamp(r + dx, x + 1, 1000);
-  if (handle.includes("n")) y = clamp(y + dy, 0, b - 1);
-  if (handle.includes("s")) b = clamp(b + dy, y + 1, 1000);
+  const w = Math.min(2, r - x), h = Math.min(2, b - y);
+  if (handle.includes("w")) x = clamp(x + dx, 0, r - w);
+  if (handle.includes("e")) r = clamp(r + dx, x + w, 1000);
+  if (handle.includes("n")) y = clamp(y + dy, 0, b - h);
+  if (handle.includes("s")) b = clamp(b + dy, y + h, 1000);
   return [x, y, r, b];
 }
 const formulaBoxWarning = "公式选框已改变，旧识别结果已清除。请重新识别，或撤销选框修改。";
 function applyBox(b, box) {
-  if (!box.some((v, i) => v !== b.box[i])) return;
+  box = box.map(v => clamp(Number(v.toFixed(4)), 0, 1000));
+  if (!box.some((v, i) => v !== b.box[i])) return false;
   checkpoint();
   b.box = box;
+  const i = draft.blocks.indexOf(b);
+  position(regions.children[i], box);
+  boxNotes.delete(b);
+  if (!autoOcr.enabled && !isImage(b)) boxNotes.set(b, "已调整范围，原文字保留。按新框取字后可确认替换。");
   if (b.kind === "formula" && b.formula) {
     delete b.formula;
-    list.children[draft.blocks.indexOf(b)].querySelector(".formula-info").replaceWith(formulaControls(b));
-    showError(formulaBoxWarning);
+    list.children[i].querySelector(".formula-info").replaceWith(formulaControls(b));
+    if (!autoOcr.enabled || b.excluded) showError(formulaBoxWarning);
   }
+  autoOcr.schedule(b);
+  boxTools();
   update();
+  return true;
 }
 function renderBoxes() {
+  const size = paper.getBoundingClientRect();
   regions.replaceChildren(...draft.blocks.map((b, i) => {
-    const node = el("button", `region ${tone(b)}`);
-    position(node, b.box);
+    const node = el("button", `region movable ${tone(b)}`);
+    position(node, b.box, size);
+    const role = marginRole(b);
+    if (role) node.dataset.margin = role;
     node.append(el("span", "", i + 1));
-    node.title = label(i, b) + (isImage(b) ? " · 方向键移动，Shift + 方向键调整大小" : "");
+    node.title = label(i, b) + (role ? (b.excluded ? " · 已排除" : " · 已保留") : "") +
+      " · Delete 删除。拖动框内移动，拖动边角缩放。方向键移动，Shift 调右下，Alt 调左上";
     node.setAttribute("aria-label", node.title);
+    node.setAttribute("aria-keyshortcuts", "Delete");
+    node.toggleAttribute("data-pending", autoOcr.has(b.id));
     node.dataset.index = i;
-    if (isImage(b)) {
-      node.classList.add("movable");
-      for (const corner of ["nw", "ne", "sw", "se"]) {
-        const handle = el("i");
-        handle.dataset.handle = corner;
-        node.append(handle);
-      }
-      node.onkeydown = event => {
-        const delta = { ArrowUp: [0, -2], ArrowDown: [0, 2], ArrowLeft: [-2, 0], ArrowRight: [2, 0] }[event.key];
-        if (!delta) return;
-        event.preventDefault();
-        applyBox(b, moveBox(b.box, ...delta, event.shiftKey ? "se" : ""));
-        position(node, b.box);
-      };
+    for (const edge of ["nw", "ne", "sw", "se", "n", "s", "w", "e"]) {
+      const handle = el("i");
+      handle.dataset.handle = edge;
+      node.append(handle);
     }
+    node.onkeydown = event => {
+      const delta = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] }[event.key];
+      if (!delta || drawing || drag || !boxForm.hidden) return;
+      event.preventDefault();
+      applyBox(b, moveBox(b.box, ...delta, event.shiftKey ? "se" : event.altKey ? "nw" : ""));
+    };
     node.onfocus = () => activate(i, "image");
     node.onclick = () => { if (!drawing) activate(i, "image"); };
     return node;
   }));
 }
-function setDrawing(active) {
-  drawing = active;
-  if (active) $("#boxes").checked = true;
-  regions.hidden = !$("#boxes").checked;
-  regions.classList.toggle("drawing", active);
-  $("#draw").setAttribute("aria-pressed", active);
-  $("#draw-help").hidden = !active;
-  $("#legend").hidden = active;
+const kindChooser = $("#draw-kind");
+for (const [key, name] of Object.entries(kinds)) kindChooser.add(new Option(name, key));
+function boxTools() {
+  const b = draft?.blocks[current], active = Boolean(drawing);
+  $("#draw").disabled = paper.hidden;
+  $("#redraw").disabled = $("#box-precision").disabled = paper.hidden || !b;
+  kindChooser.disabled = drawing === "replace";
+  $("#cancel-draw").hidden = !active;
+  $("#box-status").classList.toggle("drawing-now", active);
+  const badge = $("#box-label"), hint = $("#box-hint");
+  badge.className = drawing === "add" ? tone({kind:kindChooser.value}) : b ? tone(b) : "";
+  badge.textContent = drawing === "add" ? `新建${kinds[kindChooser.value]}` : b ? label(current, b) : "原页";
+  const read = $("#box-extract");
+  read.hidden = active || !b || isImage(b) || !boxForm.hidden || regions.hidden;
+  read.onclick = () => extractText(b, true);
+  if (active) hint.textContent = drawing === "replace" ? "在原页拖出新范围，保留本块内容与顺序。" :
+    `在原页拖出矩形${b ? `，插到第 ${current+1} 块后` : ""}。`;
+  else if (!boxForm.hidden) hint.textContent = "修改四边坐标预览选框，按 Enter 应用或 Esc 取消。";
+  else if (regions.hidden) hint.textContent = "打开识别框即可移动和缩放。";
+  else if (!b) hint.textContent = "选择类型，点“新建区域”后在原页画框。";
+  else if (recognition.has(b.id)) hint.textContent = recognition.get(b.id).message;
+  else if (hasTable(b)) hint.textContent = "结构表格按单元格导出。要按框裁图，请选“改用区域图”。";
+  else hint.textContent = boxNotes.get(b) || "拖动框内移动，拖动边角缩放，按 Delete 删除。";
 }
+function setDrawing(mode) {
+  endDrag(true);
+  if (!boxForm.hidden) finishPrecision(false);
+  drawing = mode;
+  if (mode) $("#boxes").checked = true;
+  regions.hidden = !$("#boxes").checked;
+  regions.classList.toggle("drawing", !!mode);
+  $("#draw").setAttribute("aria-pressed", mode === "add");
+  $("#redraw").setAttribute("aria-pressed", mode === "replace");
+  boxTools();
+}
+kindChooser.onchange = boxTools;
 $("#boxes").onchange = () => setDrawing(false);
-$("#draw").onclick = () => setDrawing(!drawing);
+$("#draw").onclick = () => setDrawing(drawing === "add" ? false : "add");
+$("#redraw").onclick = () => setDrawing(drawing === "replace" ? false : "replace");
 $("#cancel-draw").onclick = () => setDrawing(false);
+
+function precisionValue() {
+  const values = boxFields.map(input => input.valueAsNumber);
+  const [x, y, r, b] = values;
+  return values.every(v => v >= 0 && v <= 1000) && r - x >= 1 && b - y >= 1 ? values : null;
+}
+function finishPrecision(apply) {
+  const block = draft.blocks[current], box = precisionValue();
+  if (apply && !box) return;
+  boxForm.hidden = true;
+  regions.classList.remove("precision");
+  $("#box-precision").setAttribute("aria-expanded", false);
+  position(regions.children[current], block.box);
+  if (apply) applyBox(block, box);
+  boxTools();
+}
+boxForm.oninput = () => {
+  const box = precisionValue(), hint = $("#box-validity");
+  hint.textContent = box ? "页宽和页高各按 1000 等分，当前位置为预览。" : "范围 0–1000，宽高至少为 1。";
+  hint.classList.toggle("invalid", !box);
+  $("#box-apply").disabled = !box;
+  position(regions.children[current], box || draft.blocks[current].box);
+};
+boxForm.onsubmit = event => { event.preventDefault(); finishPrecision(true); };
+$("#box-discard").onclick = () => finishPrecision(false);
+$("#box-precision").onclick = () => {
+  if (!boxForm.hidden) return finishPrecision(false);
+  $("#boxes").checked = true;
+  setDrawing(false);
+  boxFields.forEach((input, i) => { input.value = draft.blocks[current].box[i]; });
+  boxForm.hidden = false;
+  regions.classList.add("precision");
+  $("#box-precision").setAttribute("aria-expanded", true);
+  boxForm.oninput();
+  boxTools();
+  boxFields[0].focus();
+  boxFields[0].select();
+};
+
+// Only populate a pristine, newly drawn text block. Never replace an existing correction.
+async function readNewBlock(block) {
+  const {box, kind} = block, bookPage = draft.page;
+  const wait = "正在读取框内文字…";
+  boxNotes.set(block, wait);
+  boxTools();
+  let text, message;
+  try {
+    const response = await api(`/pages/${bookPage}/extract`, "POST", {box, mode:"pdf"});
+    text = response.text.trim();
+    message = text ? "已读取框内文字，请核对。" : "未读取到文字，请按框取字使用本地 OCR，或手动输入。";
+  } catch (error) { message = error.message; }
+  const index = draft.blocks.indexOf(block);
+  if (index < 0 || block.box !== box || block.kind !== kind || boxNotes.get(block) !== wait) return;
+  const input = list.children[index].querySelector("textarea");
+  if (block.text || input.value || input === document.activeElement || busy || block.excluded) {
+    boxNotes.delete(block);
+  } else {
+    if (text) {
+      block.text = input.value = text;
+      block.text_edited = false;
+      resizeText(input);
+    }
+    boxNotes.set(block, message);
+    if (!text) autoOcr.schedule(block);
+  }
+  if (index === current) boxTools();
+  update();
+}
 function point(event) {
   const rect = paper.getBoundingClientRect();
-  return [clamp(Math.round((event.clientX - rect.left) * 1000 / rect.width), 0, 1000),
-    clamp(Math.round((event.clientY - rect.top) * 1000 / rect.height), 0, 1000)];
+  return [(event.clientX - rect.left) * 1000 / rect.width, (event.clientY - rect.top) * 1000 / rect.height];
 }
 regions.onpointerdown = event => {
-  if (event.button !== 0 || !event.isPrimary || drag) return;
+  if (event.button !== 0 || !event.isPrimary || drag || !boxForm.hidden) return;
   let node = event.target.closest(".region");
+  const [x, y] = point(event), handle = event.target.dataset.handle;
   if (drawing) {
-    node = el("div", "region figure-color preview");
+    const target = drawing === "add" ? {kind: kindChooser.value} : draft.blocks[current];
+    node = el("div", `region ${tone(target)} preview`);
+    position(node, [x, y, x, y]);
     regions.append(node);
   } else {
     if (!node) return;
     activate(Number(node.dataset.index), "image");
-    if (!node.classList.contains("movable")) return;
+    node.focus({preventScroll:true});
   }
   event.preventDefault();
-  const [x, y] = point(event);
-  drag = { id: event.pointerId, node, x, y, drawing, handle: event.target.dataset.handle, block: draft.blocks[current] };
+  drag = { id: event.pointerId, node, x, y, startX:event.clientX, startY:event.clientY,
+    drawing, handle, block: draft.blocks[current] };
   regions.setPointerCapture(event.pointerId);
 };
-regions.onpointermove = event => {
+// A handled touch drag must not start kinetic scrolling or consume the next toolbar tap.
+regions.addEventListener("touchstart", event => {
+  if (drag && event.cancelable) event.preventDefault();
+}, {passive: false});
+function previewDrag(event) {
   if (drag?.id !== event.pointerId) return;
+  if (!drag.box && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 3) return;
+  if (!drag.box && drag.drawing !== "add" && autoOcr.has(drag.block.id)) {
+    drag.resume = true;
+    autoOcr.cancel(drag.block.id);
+  }
   const [x, y] = point(event), { x: x0, y: y0 } = drag;
-  drag.box = drag.drawing ? [Math.min(x, x0), Math.min(y, y0), Math.max(x, x0), Math.max(y, y0)] :
-    moveBox(drag.block.box, x - x0, y - y0, drag.handle);
+  drag.box = (drag.drawing ? [Math.min(x, x0), Math.min(y, y0), Math.max(x, x0), Math.max(y, y0)] :
+    moveBox(drag.block.box, x - x0, y - y0, drag.handle)).map(v => clamp(Number(v.toFixed(4)), 0, 1000));
   position(drag.node, drag.box);
-};
+  const [l, t, r, b] = drag.box;
+  $("#box-hint").textContent = `左 ${Math.round(l)}　上 ${Math.round(t)}　宽 ${Math.round(r-l)}　高 ${Math.round(b-t)}`;
+}
+regions.onpointermove = previewDrag;
 function endDrag(cancel = false) {
   if (!drag) return;
-  const { node, block, box, drawing: creating, id } = drag;
+  const { node, block, box, drawing: mode, id, resume } = drag;
   drag = null;
   if (regions.hasPointerCapture(id)) regions.releasePointerCapture(id);
-  if (creating) {
+  boxTools();
+  if (mode) {
     node.remove();
-    if (cancel || !box || box[2] - box[0] < 4 || box[3] - box[1] < 4) return;
+    if (cancel || !box || box[2] - box[0] < 3 || box[3] - box[1] < 3) {
+      if (resume) autoOcr.schedule(block);
+      if (!cancel) $("#box-hint").textContent = "请按住并拖出一个更大的矩形。";
+      return;
+    }
     setDrawing(false);
-    insert(createBlock($("#draw-kind").value, box));
+    if (mode === "replace") {
+      if (!applyBox(block, box) && resume) autoOcr.schedule(block);
+    } else {
+      const added = createBlock(kindChooser.value, box);
+      insert(added, false);
+      if (!isImage(added)) readNewBlock(added);
+      else if (added.kind === "formula") autoOcr.schedule(added);
+    }
+    regions.children[current]?.focus({preventScroll:true});
   } else if (!cancel && box) {
-    applyBox(block, box);
-  } else position(node, block.box);
+    if (!applyBox(block, box) && resume) autoOcr.schedule(block);
+  } else {
+    position(node, block.box);
+    if (resume) autoOcr.schedule(block);
+  }
 }
-regions.onpointerup = event => { if (drag?.id === event.pointerId) endDrag(); };
+regions.onpointerup = event => {
+  if (drag?.id === event.pointerId) { previewDrag(event); endDrag(); }
+};
+regions.onpointercancel = event => { if (drag?.id === event.pointerId) endDrag(true); };
 regions.onlostpointercapture = event => { if (drag?.id === event.pointerId) endDrag(true); };
+window.addEventListener("blur", () => endDrag(true));
 
 const bookDialog = $("#book-dialog"), toc = $("#toc"), exportDialog = $("#export-dialog");
 for (const close of document.querySelectorAll("[data-close]")) close.onclick = () => close.closest("dialog").close();
@@ -1037,7 +1555,17 @@ window.addEventListener("beforeunload", event => {
   event.returnValue = "";
 });
 document.addEventListener("keydown", event => {
-  if (event.isComposing) return;
+  if (event.isComposing || event.defaultPrevented) return;
+  if (event.key === "Delete" && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey) {
+    const node = event.target;
+    if (!draft || busy || conflict || drag || drawing || !boxForm.hidden || event.repeat ||
+        document.querySelector("dialog[open]") || node.isContentEditable ||
+        node.closest("textarea, input, select, [role=textbox]")) return;
+    if (node !== regions.children[current] && node !== list.children[current]) return;
+    const block = draft.blocks[current];
+    if (block) { event.preventDefault(); removeBlock(block, true); }
+    return;
+  }
   if (event.key === "Escape" && !document.querySelector("dialog[open]")) { endDrag(true); setDrawing(false); }
   if (!event.ctrlKey && !event.metaKey) return;
   if (event.key.toLowerCase() === "s") {

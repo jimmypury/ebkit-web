@@ -1,6 +1,6 @@
 """ebkit —— 电子书元数据与扫描 PDF 书签工具的共享实现包。
 
-版本与规格对应关系见 docs/dev_spec_v1.0.md 第 0 章。
+版本与规格对应关系见 docs/specs/ebook_tools_dev_spec_v1.0.md 第 0 章。
 """
 
 from __future__ import annotations

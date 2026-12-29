@@ -594,11 +594,16 @@ def _build_evidence(
     return strong_flat, weak_flat, dict(strong_exact), dict(weak_exact)
 
 
-def _footer_offset_votes(texts: list[str], toc_flags: list[bool]) -> Counter:
+def _footer_offset_votes(texts: list[str], toc_flags: list[bool], printed=None) -> Counter:
     """从页首/页尾单独成行的印刷页码推断「物理页 - 印刷页」偏移。"""
     votes: Counter = Counter()
     for index, text in enumerate(texts):
         if toc_flags[index]:
+            continue
+        if printed is not None:
+            number = printed[index]
+            if type(number) is int and 1 <= number <= 9999:
+                votes[index + 1 - number] += 1
             continue
         lines = [line.strip() for line in _split_lines(text) if line.strip()]
         if not lines:
@@ -640,6 +645,7 @@ def _outline_from_printed_toc(
     headings: list[list[str]],
     toc_flags: list[bool],
     warnings: list[str],
+    printed=None,
 ) -> list[list] | None:
     """把印刷目录条目映射到物理页；映射不可靠时返回 None（绝不硬猜）。"""
     page_count = len(texts)
@@ -689,7 +695,7 @@ def _outline_from_printed_toc(
 
     # 2) 标题有歧义时，退而用页眉/页脚单独成行的印刷页码定位，再逐条标题复核。
     if offset is None:
-        foot = _footer_offset_votes(texts, toc_flags)
+        foot = _footer_offset_votes(texts, toc_flags, printed)
         if foot:
             ranked = foot.most_common(2)
             best, count = ranked[0]
@@ -984,8 +990,11 @@ def build_outline(
     if any(toc_flags):
         entries = _collect_toc_entries(toc_stats, toc_flags)
         if entries:
+            # 自动转换已经分离页眉页脚，只把专门确认的印刷页码用于偏移投票。
+            printed = ([p.get('printed') for p in pages]
+                       if all(isinstance(p, dict) and 'printed' in p for p in pages) else None)
             printed_toc = _outline_from_printed_toc(
-                entries, texts, headings, toc_flags, warnings
+                entries, texts, headings, toc_flags, warnings, printed
             )
             if printed_toc is not None:
                 return printed_toc, SOURCE_PRINTED_TOC, warnings

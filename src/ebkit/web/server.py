@@ -95,7 +95,7 @@ def create_app(home: Path | None = None, env: Path | None = None):
         return FileResponse(STATIC / 'index.html')
 
     app.mount('/static', StaticFiles(directory=STATIC), name='static')
-    proof_busy = mount_proof(app, jobs, STATIC, FILES, _json)
+    proof_busy = mount_proof(app, jobs, STATIC, FILES, _json, settings)
 
     @app.get('/api/settings')
     def get_settings():
@@ -114,6 +114,9 @@ def create_app(home: Path | None = None, env: Path | None = None):
         with settings.lock:
             require_current(request)
             cfg = settings.for_test(role, body)
+        if role == 'ocr':
+            from ebkit.conversion.ocr import probe as probe_ocr
+            return {'ok': True, 'message': await run_in_threadpool(probe_ocr, cfg)}
         return {'ok': True, 'message': await run_in_threadpool(probe, role, cfg)}
 
     @app.get('/api/jobs')

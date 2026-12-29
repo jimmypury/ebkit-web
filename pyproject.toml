@@ -32,6 +32,7 @@ ebook-metadata = "ebkit.cli.metadata:main"
 ebkit-web = "ebkit.web.server:main"
 ebkit-layout = "ebkit.conversion.layout_model:main"
 ebkit-formula = "ebkit.conversion.formula_model:main"
+ebkit-ocr = "ebkit.conversion.ocr_model:main"
 
 [tool.setuptools.package-data]
 "ebkit.web" = ["static/*"]
