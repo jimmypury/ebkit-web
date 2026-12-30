@@ -1,0 +1,41 @@
+name: ebkit
+
+services:
+  web:
+    image: ${EBKIT_IMAGE:-ebkit-web:local}
+    build:
+      context: .
+      args:
+        # 仅接受无凭据的公开 PyPI 镜像地址；默认空值使用官方 PyPI。
+        EBKIT_PUBLIC_PYPI: ${EBKIT_PUBLIC_PYPI:-}
+        # 仅接受无凭据的公开 Debian 镜像基址；默认空值使用 deb.debian.org。
+        EBKIT_PUBLIC_DEBIAN: ${EBKIT_PUBLIC_DEBIAN:-}
+    # 只发布到宿主回环地址；Host 白名单与同源校验仍由应用执行。
+    ports:
+      - "127.0.0.1:${EBKIT_PORT:-8765}:8765"
+    environment:
+      EBKIT_HOST: 0.0.0.0
+      EBKIT_PORT: 8765
+    volumes:
+      - data:/data
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 30s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "/app/docker/healthcheck.py"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  data:

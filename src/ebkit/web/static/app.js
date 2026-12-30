@@ -27,6 +27,7 @@ function message(node, text = "") {
 async function api(path, method = "GET", payload) {
   const headers = method === "GET" ? {} : { "X-Ebkit": "1" };
   if (method !== "GET" && settings) headers["X-Ebkit-Settings"] = settings.revision;
+  if (path.endsWith("/retry") && payload?.confirm_remote) headers["X-Ebkit-Confirm-Remote"] = "1";
   if (payload) headers["Content-Type"] = "application/json";
   let response;
   try {
@@ -54,7 +55,7 @@ const layoutModels = { "pp-doclayout-v3": "PP-DocLayoutV3", "doclayout-yolo": "D
 const layoutName = engine => engine === "rules" ? "本地规则" : layoutModels[engine] || engine;
 const layoutSelect = $("#layout-engine");
 const ocrSelect = $("#ocr-engine"), testOcr = $("#test-ocr"), ocrResult = $("#ocr-result");
-const ocrNames = { rapidocr: "RapidOCR", "deepseek-ocr-2": "DeepSeek-OCR 2", "glm-ocr": "GLM-OCR", remote: "远程多模态 LLM" };
+const ocrNames = { rapidocr: "RapidOCR", hybrid: "智能混合 OCR", "deepseek-ocr-2": "DeepSeek-OCR 2", "glm-ocr": "GLM-OCR", remote: "远程多模态 LLM" };
 const ocrName = id => ocrNames[id] || id;
 const legacyNote = "当前服务仅支持原有识图设置。请重启 ebkit Web 并刷新页面，以选择 OCR 引擎。";
 let probeVersion = 0;
@@ -139,12 +140,17 @@ function selectOcr() {
   const id = ocrSelect.value, remote = id === "remote";
   const unavailable = !id || ocrSelect.selectedOptions[0].disabled;
   $("#fallback-option").hidden = id === "rapidocr";
+  $("#resident-option").hidden = remote || id === "rapidocr" || !Object.hasOwn(settings.ocr, "resident");
+  $("#resident-hint").textContent = settings.ocr.server_available
+    ? "连续识别多页时可减少模型加载。内存不足时逐页加载，空闲或本书识别结束后释放。"
+    : "未检测到 llama-server，将逐页加载。可用 ebkit-ocr runtime 更新本机运行程序。";
   $("#ocr-remote").hidden = !remote;
   $("#vision").disabled = !remote;
   $("#ocr-info").classList.toggle("caution", remote || unavailable);
   $("#ocr-info").textContent = remote ? "向支持图片输入和行坐标 JSON 的 OpenAI Chat 兼容接口发送缺少可用文字的书页。转换和测试都可能产生费用。"
     : unavailable ? "所选引擎暂不可用。请查看下方安装说明，或选择其他引擎。"
     : id === "rapidocr" ? "默认本机引擎，适合批量识别中英文扫描页。校订时也可单独选择引擎。"
+    : id === "hybrid" ? "先由 RapidOCR 定位。遇到低置信度或异常文字时，再尝试可用的本机专用模型。此模式不发送书页。"
     : "本机 CPU 转录较慢。整页使用 RapidOCR 定位，未匹配的行保留原识别文字。框选取字可直接查看转录。";
   resetProbe(true);
 }
@@ -178,6 +184,7 @@ function renderOcr(ocr) {
   ocrSelect.value = ocr.engine;
   $("#ocr-install").open = !!ocrSelect.selectedOptions[0]?.disabled;
   $("#ocr-fallback").checked = ocr.fallback;
+  $("#ocr-resident").checked = !!ocr.resident;
   $("#ocr-remote").replaceChildren(renderModel("vision"));
   selectOcr();
 }
@@ -318,6 +325,7 @@ $("#settings-form").addEventListener("submit", async event => {
   if (save.disabled) return;
   const body = { vision: modelPayload("vision"), decision: modelPayload("decision") };
   if (settings.ocr) body.ocr = { engine: ocrSelect.value, fallback: $("#ocr-fallback").checked };
+  if (body.ocr && !$("#resident-option").hidden) body.ocr.resident = $("#ocr-resident").checked;
   // A previously selected model may have been removed since the last save.
   if (settings.layout && layoutSelect.selectedOptions[0]?.disabled === false) {
     body.layout = { engine: layoutSelect.value };
@@ -361,7 +369,8 @@ let polling = false;
 
 function describe(job) {
   const parts = [];
-  if (job.created_at) parts.push(dateFormat.format(new Date(job.created_at)));
+  if (job.created_at && Number.isFinite(Date.parse(job.created_at))) parts.push(dateFormat.format(new Date(job.created_at)));
+  if (job.incremental) parts.push(job.refresh_pages?.length ? `增量转换 · 含 ${job.refresh_pages.length} 页指定 OCR` : "增量转换");
   if (active(job)) {
     if (job.stage) parts.push(job.stage);
     if (job.progress != null) parts.push(`${job.progress}%`);
@@ -371,8 +380,13 @@ function describe(job) {
     const pages = report.text_pages == null ? `${report.pages} 页` : `有文字 ${report.text_pages} / ${report.pages} 页`;
     const source = report.outline_source ? `（${report.outline_source}）` : "";
     parts.push(pages, `OCR ${report.ocr_pages} 页`, `${report.bookmarks} 个书签${source}`);
+    const reused = report.checkpoints?.reused;
+    if (reused?.native) parts.push(`复用页面分析 ${reused.native} 页`);
+    if (reused?.ocr) parts.push(`复用 OCR ${reused.ocr} 页`);
+    if (reused?.layout) parts.push(`复用版面 ${reused.layout} 页`);
+    if (reused?.formula) parts.push(`复用公式 ${reused.formula} 项`);
     const ocr = report.ocr_summary;
-    if (ocr?.attempted) {
+    if (ocr && (ocr.attempted || reused?.ocr)) {
       const used = Object.entries(ocr.used).map(([id, count]) => `${ocrName(id)} ${count} 页`);
       parts.push(`${ocrName(ocr.engine)} 尝试 ${ocr.attempted} 页`, `实际使用 ${used.join("、") || "0 页"}`);
       const fallback = ocr.fallback_pages;
@@ -441,6 +455,10 @@ function renderJob(job) {
     proof.href = `/proof/${encodeURIComponent(job.id)}` + (firstReview ? `?page=${firstReview}` : '');
     proof.setAttribute("aria-label", `校订 ${job.name}`);
     actions.append(proof);
+    const quality = element("a", "btn", "质量检查");
+    quality.href = `/proof/${encodeURIComponent(job.id)}?quality=1`;
+    quality.setAttribute("aria-label", `质量检查 ${job.name}`);
+    actions.append(quality);
     const choices = [["pdf", "PDF"], ["epub", "EPUB"], ["report", "报告"]];
     if (job.report?.formula_summary?.total) choices.push(["formulas", "公式包"]);
     for (const [type, label] of choices) {
@@ -453,6 +471,7 @@ function renderJob(job) {
     }
     action("本地重排", () => changeJob(job, "reflow"));
     actions.lastElementChild.title = "按当前版面设置从现有 PDF 生成新任务，保留原结果，不调用远程模型";
+    action("增量转换", () => confirmConversion(job, "incremental"));
   }
   if (job.local) {
     if (job.status === "failed" && job.file) action("重试", () => {
@@ -474,7 +493,7 @@ function renderJob(job) {
   } else if (active(job)) {
     action("取消", () => changeJob(job, "cancel"));
   } else {
-    if (job.status !== "done") action("重试", () => changeJob(job, "retry"));
+    if (job.status !== "done" && !job.damaged) action("继续转换", () => confirmConversion(job, "retry"));
     action("删除", () => confirmDelete(job), true);
   }
   row.append(book, body, actions);
@@ -561,7 +580,7 @@ function acceptJob(job) {
   refresh();
 }
 
-async function changeJob(job, action) {
+async function changeJob(job, action, payload) {
   if (pending.has(job.id)) return;
   pending.add(job.id);
   message(jobsError);
@@ -569,12 +588,13 @@ async function changeJob(job, action) {
   try {
     if (action === "delete") {
       await api(pathFor(job), "DELETE");
+      try { localStorage.removeItem(`ebkit.proof.pending.v1:${job.id}`); } catch { /* Storage disabled. */ }
       version++;
       jobs = jobs.filter(other => other.id !== job.id);
       $("#updates").textContent = `已删除 ${job.name}`;
     } else {
-      acceptJob(await api(`${pathFor(job)}/${action}`, "POST"));
-      if (action === "retry" || action === "reflow") filter.value = "all";
+      acceptJob(await api(`${pathFor(job)}/${action}`, "POST", payload));
+      if (["retry", "reflow", "incremental"].includes(action)) filter.value = "all";
     }
   } catch (error) {
     message(jobsError, `${job.name} 操作失败。${error.message}`);
@@ -582,6 +602,50 @@ async function changeJob(job, action) {
     pending.delete(job.id);
     renderJobs();
   }
+}
+
+const resumeDialog = $("#resume");
+$("#resume-cancel").onclick = () => resumeDialog.close();
+function confirmConversion(job, action) {
+  if (!settings) return message(jobsError, "请先读取模型设置。");
+  const incremental = action === "incremental";
+  const external = !job.local_reflow && (settings.vision.enabled || settings.decision.enabled);
+  $("#resume-title").textContent = incremental ? "增量转换" : "从检查点继续";
+  $("#resume-book").textContent = job.name;
+  $("#resume-description").textContent = incremental
+    ? "从原始文件新建任务，复用与当前设置匹配的识别结果。原任务的手工校订和历史版本只在原任务中保留。"
+    : "按当前设置复用完整的检查点。未完成、损坏或设置不匹配的内容会重新计算。";
+  if (job.refresh_pages?.length) {
+    $("#resume-description").textContent += `此前指定的 ${job.refresh_pages.length} 页仍按 OCR 处理，优先复用其有效结果。`;
+  }
+  $("#resume-range").hidden = !incremental;
+  const pages = $("#resume-pages");
+  pages.value = "";
+  pages.setCustomValidity("");
+  pages.oninput = () => pages.setCustomValidity("");
+  $("#resume-page-count").textContent = incremental ? `共 ${job.report.pages} 页` : "";
+  const routes = [settings.vision.enabled && `书页图片（${settings.vision.model}）`,
+    settings.decision.enabled && `目录候选（${settings.decision.model}）`].filter(Boolean);
+  $("#resume-policy").textContent = external
+    ? `需要重算时将向远程模型发送${routes.join("、")}。已发出但未保存的请求可能重复计费。`
+    : "仅使用本机模型处理。";
+  $("#resume-policy").classList.toggle("remote", external);
+  $("#resume-accept").textContent = external ? "确认使用远程服务" : "开始转换";
+  $("#resume-form").onsubmit = event => {
+    event.preventDefault();
+    const value = pages.value.trim();
+    if (incremental && value && value.split(/[,，]/).some(item => {
+      const match = item.match(/^\s*([0-9]{1,4})(?:\s*[-–]\s*([0-9]{1,4}))?\s*$/);
+      return !match || +match[1] < 1 || +(match[2] || match[1]) > job.report.pages || (match[2] && +match[1] > +match[2]);
+    })) {
+      pages.setCustomValidity(`请填写 1 至 ${job.report.pages} 之间的页码，例如 1, 3-5`);
+      pages.reportValidity();
+      return;
+    }
+    resumeDialog.close();
+    changeJob(job, action, { pages: value, confirm_remote: external });
+  };
+  resumeDialog.showModal();
 }
 
 const deletion = $("#confirm-delete");

@@ -1,15 +1,21 @@
 """校订稿的严格输入边界。客户端只能提交语义数据，资源和路径来自本机原始任务。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import os
 import re
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import HTTPException
 
 from ebkit.conversion.proof import TYPES, VISUAL
 from ebkit.infra.jsonio import atomic_write_text
+
+PDF_MODES = ('preserve', 'edited', 'all')
 
 
 def check(condition, detail):
@@ -26,6 +32,12 @@ def string(value, length=100000):
 def number(value, maximum):
     check(type(value) is int and 1 <= value <= maximum, f'数值必须为 1 至 {maximum} 的整数')
     return value
+
+
+def check_pdf_mode(value):
+    """PDF 导出模式：默认保留原文字层，另两种明确选择重建扫描页隐藏文字层。"""
+    check(value in (None, *PDF_MODES), '不支持的 PDF 导出模式')
+    return value or 'preserve'
 
 
 def validate_box(box):
@@ -166,6 +178,7 @@ class ProofStore:
         self.output = folder / 'output'
         self.path = folder / 'proof' / 'draft.json'
         self.exports = folder / 'proof' / 'exports'
+        self.history = folder / 'proof' / 'history'
         self.name = job['name']
         self.total = job['report']['pages']
         self.formula_review = job['report'].get('formula_summary', {}).get('review_pages', [])
@@ -181,13 +194,42 @@ class ProofStore:
         return {'title': report['title'], 'author': report.get('author') or '', 'revision': 0,
                 'toc': toc, 'changes': {}, 'reviewed_pages': []}
 
+    def export_dir(self, revision, pdf_mode='preserve'):
+        mode = check_pdf_mode(pdf_mode)
+        check(type(revision) is int and revision >= 0, '无效的校订版本号')
+        return self.exports / (str(revision) if mode == 'preserve' else f'{revision}-{mode}')
+
+    def has_formulas(self, revision, pdf_mode='preserve'):
+        return (self.export_dir(revision, pdf_mode) / 'formulas.zip').is_file()
+
+    def _export_index(self):
+        # 旧默认模式目录为 "{revision}"，保持原有公开结构以兼容旧客户端；
+        # 新增的 edited / all 模式目录为 "{revision}-edited" / "{revision}-all"。
+        entries = []
+        if self.exports.is_dir():
+            for path in self.exports.iterdir():
+                match = re.fullmatch(r'(\d+)(?:-(edited|all))?', path.name)
+                if not match or not (path / 'report.json').is_file():
+                    continue
+                revision, mode = int(match.group(1)), match.group(2) or 'preserve'
+                if mode == 'preserve':
+                    payload = {'revision': revision}
+                else:
+                    payload = {'revision': revision, 'pdf_mode': mode,
+                               'has_formulas': (path / 'formulas.zip').is_file()}
+                entries.append((revision, PDF_MODES.index(mode), payload))
+        entries.sort(key=lambda item: (-item[0], item[1]))
+        return [item[2] for item in entries]
+
     def public(self, draft):
-        revisions = [int(p.name) for p in self.exports.glob('*') if p.name.isdecimal() and (p/'report.json').is_file()]
+        revisions = [int(p.name) for p in self.exports.glob('*')
+                     if p.name.isdecimal() and (p / 'report.json').is_file()]
         return {k: v for k, v in draft.items() if k != 'changes'} | {
             'name': self.name, 'total': self.total, 'edited_pages': sorted(map(int, draft['changes'])),
             'formula_review': self.formula_review,
-            'formula_exports': [rev for rev in revisions if (self.exports / str(rev) / 'formulas.zip').is_file()],
-            'exports': [{'revision': rev} for rev in sorted(revisions, reverse=True)]}
+            'formula_exports': sorted(rev for rev in revisions
+                                      if (self.exports / str(rev) / 'formulas.zip').is_file()),
+            'exports': self._export_index()}
 
     def current(self, data):
         draft = self.load()
@@ -195,6 +237,194 @@ class ProofStore:
         if draft['revision'] != data['revision']:
             raise HTTPException(409, '校订稿已更新，请先保留当前修改并刷新，旧版本未覆盖新稿')
         return draft
+
+    def history_has(self, revision):
+        return self.history.is_dir() and (self.history / f'{revision}.json').is_file()
+
+    def _history_path(self, revision):
+        return self.history / f'{revision}.json'
+
+    def _page_path(self, digest):
+        return self.history / 'pages' / f'{digest}.json'
+
+    def _store_page(self, blocks):
+        """按内容寻址保存单页校订块；相同内容在多次自动保存间只存一份。"""
+        text = json.dumps(blocks, ensure_ascii=False, sort_keys=True, separators=(',', ':'),
+                          allow_nan=False)
+        digest = hashlib.sha256(text.encode('utf-8')).hexdigest()
+        path = self._page_path(digest)
+        if not path.is_file():
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            temp = path.parent / f'.{digest}.tmp-{uuid.uuid4().hex}'
+            atomic_write_text(temp, text)
+            try:
+                os.link(temp, path)  # 原子创建；并发写入相同内容只保留一份。
+            except FileExistsError:
+                pass
+            finally:
+                temp.unlink(missing_ok=True)
+        return digest
+
+    def _load_page(self, digest):
+        if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            raise HTTPException(409, '该历史版本数据不完整，无法恢复')
+        try:
+            text = self._page_path(digest).read_text(encoding='utf-8')
+        except OSError:
+            raise HTTPException(409, '该历史版本内容缺失，无法恢复') from None
+        if hashlib.sha256(text.encode('utf-8')).hexdigest() != digest:
+            raise HTTPException(409, '该历史版本内容损坏，无法恢复')
+        try:
+            blocks = json.loads(text)
+        except ValueError:
+            raise HTTPException(409, '该历史版本内容损坏，无法恢复') from None
+        if not isinstance(blocks, list):
+            raise HTTPException(409, '该历史版本内容损坏，无法恢复')
+        return blocks
+
+    def record_history(self, draft, *, reason='保存校订', created_at=None):
+        revision = draft.get('revision')
+        check(type(revision) is int and revision >= 0, '无效的校订版本号')
+        changes = {}
+        source = draft.get('changes', {})
+        check(isinstance(source, dict), '校订稿数据格式无效')
+        for key, blocks in source.items():
+            check(isinstance(key, str) and key.isdecimal() and isinstance(blocks, list),
+                  '校订稿数据格式无效')
+            changes[key] = self._store_page(blocks)
+        record = {
+            'format': 2,
+            'revision': revision,
+            'reason': string(reason, 80).strip() or '保存校订',
+            'created_at': created_at or datetime.now(timezone.utc).isoformat(timespec='seconds'),
+            'title': draft.get('title', ''), 'author': draft.get('author', ''),
+            'toc': draft.get('toc', []), 'changes': changes,
+            'reviewed_pages': list(draft.get('reviewed_pages', [])),
+        }
+        path = self._history_path(revision)
+        if self.history_has(revision):
+            raise HTTPException(409, '该历史版本已存在，拒绝覆盖')
+        self.history.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temp = self.history / f'.{revision}.tmp-{uuid.uuid4().hex}'
+        atomic_write_text(temp, json.dumps(record, ensure_ascii=False, allow_nan=False))
+        try:
+            os.link(temp, path)  # 原子创建，已存在的不可变版本不会被覆盖。
+        finally:
+            temp.unlink(missing_ok=True)
+        return path
+
+    def history_versions(self, upto=None):
+        # 只列出已发布的版本：写历史后、发布 draft 前中断留下的更高版本不展示。
+        if upto is None:
+            upto = self.load()['revision']
+        versions = []
+        if self.history.is_dir():
+            paths = [(int(p.stem), p) for p in self.history.glob('*.json') if p.stem.isdecimal()]
+            for revision, path in sorted(paths, reverse=True):
+                if revision > upto:
+                    continue
+                try:
+                    record = json.loads(path.read_bytes())
+                except (OSError, ValueError):
+                    continue
+                if (not isinstance(record, dict) or record.get('revision') != revision
+                        or not isinstance(record.get('changes'), dict)
+                        or not all(str(key).isdecimal()
+                                   and (isinstance(value, list) or
+                                        (isinstance(value, str)
+                                         and re.fullmatch(r'[0-9a-f]{64}', value)))
+                                   for key, value in record['changes'].items())
+                        or not isinstance(record.get('reviewed_pages'), list)
+                        or not isinstance(record.get('toc'), list)
+                        or not isinstance(record.get('title'), str)):
+                    continue
+                versions.append({
+                    'revision': revision,
+                    'reason': record.get('reason') if isinstance(record.get('reason'), str) else '保存校订',
+                    'created_at': record.get('created_at') if isinstance(record.get('created_at'), str) else None,
+                    'title': record['title'],
+                    'author': record.get('author') if isinstance(record.get('author'), str) else '',
+                    'edited_pages': sorted(int(k) for k in record['changes'] if str(k).isdecimal()),
+                    'reviewed_pages': sorted(n for n in record['reviewed_pages'] if type(n) is int),
+                    'toc_count': len(record['toc']),
+                })
+        return versions
+
+    def history_record(self, revision):
+        """读取一条历史记录（页面块仍为内容摘要），校验元数据与引用格式。"""
+        if type(revision) is not int or revision < 0:
+            raise HTTPException(404, '找不到该历史版本')
+        try:
+            record = json.loads(self._history_path(revision).read_bytes())
+        except (OSError, ValueError):
+            raise HTTPException(404, '找不到该历史版本') from None
+        if (not isinstance(record, dict) or record.get('revision') != revision
+                or not isinstance(record.get('title'), str)
+                or not isinstance(record.get('author'), str)
+                or not isinstance(record.get('toc'), list)
+                or not isinstance(record.get('changes'), dict)
+                or not isinstance(record.get('reviewed_pages'), list)):
+            raise HTTPException(409, '该历史版本数据不完整，无法恢复')
+        for key, value in record['changes'].items():
+            if not (isinstance(key, str) and key.isdecimal()
+                    and (isinstance(value, list)
+                         or (isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value)))):
+                raise HTTPException(409, '该历史版本数据不完整，无法恢复')
+        return record
+
+    def history_page(self, record, page):
+        value = record['changes'].get(str(page))
+        if value is None:
+            return None
+        if isinstance(value, list):  # 兼容内联保存的旧格式历史
+            return value
+        return self._load_page(value)
+
+    def history_snapshot(self, revision):
+        record = self.history_record(revision)
+        return {**record, 'changes': {key: self.history_page(record, int(key))
+                                      for key in record['changes']}}
+
+    def commit(self, draft, *, reason='保存校订'):
+        """保存、恢复本页与批量修改的统一提交入口：版本 +1、原子落盘并记录不可变历史。"""
+        check(isinstance(draft, dict) and type(draft.get('revision')) is int and draft['revision'] >= 0,
+              '缺少校订版本号')
+        base = draft['revision']
+        disk = self.load()
+        if disk['revision'] != base:
+            raise HTTPException(409, '校订稿已更新，请先保留当前修改并刷新，旧版本未覆盖新稿')
+        check(isinstance(draft.get('title'), str) and isinstance(draft.get('author'), str)
+              and isinstance(draft.get('toc'), list) and isinstance(draft.get('changes'), dict)
+              and isinstance(draft.get('reviewed_pages'), list), '校订稿数据格式无效')
+        next_draft = {
+            'title': draft['title'], 'author': draft['author'], 'revision': base + 1,
+            'toc': draft['toc'], 'changes': draft['changes'],
+            'reviewed_pages': draft['reviewed_pages'],
+        }
+        # 上次提交若在写历史后、发布 draft 前中断，会留下未发布的 base+1 历史。
+        # 它从未成为当前稿，移到隐藏备份后重新记录，避免阻塞后续所有保存。
+        orphan = self._history_path(base + 1)
+        if orphan.is_file():
+            self.history.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.replace(orphan, self.history / f'.orphan-{base + 1}-{uuid.uuid4().hex}.json')
+        created = []
+        try:
+            # 旧草稿首次变更前先成为历史基线；新草稿的 0 版同样可作为初始基线恢复。
+            if not self.history_has(base):
+                self.record_history(disk, reason='历史基线')
+                created.append(base)
+            self.record_history(next_draft, reason=reason)
+            created.append(base + 1)
+            atomic_write_text(self.path, json.dumps(next_draft, ensure_ascii=False, allow_nan=False))
+        except BaseException:
+            # 只回滚本次失败提交新写的历史文件，不触碰已有历史。
+            for revision in created:
+                try:
+                    self._history_path(revision).unlink()
+                except OSError:
+                    pass
+            raise
+        return self.public(next_draft)
 
     def page(self, n):
         original = json.loads(self.original(n).read_bytes())
@@ -217,6 +447,7 @@ class ProofStore:
         original = json.loads(path.read_bytes())
         if reset:
             blocks = original['blocks']
+            reason = '恢复本页'
         else:
             blocks = validate_blocks(data.get('blocks'), original)
             _protect_corrections(blocks, original)
@@ -224,6 +455,7 @@ class ProofStore:
             draft['title'] = string(data.get('title'), 500).strip()
             draft['author'] = string(data.get('author', ''), 500).strip()
             check(draft['title'], '请填写书名')
+            reason = '自动保存' if data.get('reason') == '自动保存' else '手动保存'
         if blocks == original['blocks']:
             draft['changes'].pop(str(n), None)
         else:
@@ -232,6 +464,4 @@ class ProofStore:
         if not reset and data.get('reviewed') is True:
             reviewed.add(n)
         draft['reviewed_pages'] = sorted(reviewed)
-        draft['revision'] += 1
-        atomic_write_text(self.path, json.dumps(draft, ensure_ascii=False, allow_nan=False))
-        return self.public(draft) | {'blocks': blocks, 'page': n, 'reviewed': n in reviewed}
+        return self.commit(draft, reason=reason) | {'blocks': blocks, 'page': n, 'reviewed': n in reviewed}

@@ -111,6 +111,10 @@
           <p id="ocr-info" class="model-info" role="status"></p>
           <div id="ocr-remote" hidden></div>
           <label id="fallback-option"><input type="checkbox" id="ocr-fallback">识别失败时改用本机 RapidOCR</label>
+          <div id="resident-option" hidden>
+            <label><input type="checkbox" id="ocr-resident" aria-describedby="resident-hint">内存充足时，在本书内复用专用模型</label>
+            <p class="model-info" id="resident-hint"></p>
+          </div>
           <div class="tools probe">
             <button type="button" class="btn" id="test-ocr" aria-describedby="test-note">测试 OCR</button>
             <span id="test-note" class="model-info">只测试合成图片。保存后才会用于新任务。</span>
@@ -163,6 +167,21 @@
       <p class="test-result" role="status"></p>
     </fieldset>
   </template>
+  <dialog id="resume" aria-labelledby="resume-title" aria-describedby="resume-description resume-policy">
+    <form id="resume-form">
+      <h2 id="resume-title">增量转换</h2>
+      <strong id="resume-book"></strong>
+      <p id="resume-description"></p>
+      <div id="resume-range">
+        <label for="resume-pages">指定重新 OCR 的页码 <span id="resume-page-count"></span></label>
+        <input id="resume-pages" type="text" maxlength="16000" placeholder="例如 2, 5-8，留空自动复用" aria-describedby="resume-help">
+        <p class="model-info" id="resume-help">按 PDF 物理页码或 ZIP 中的图片顺序填写。指定页会重新识别，原生可见文字仍保留。</p>
+      </div>
+      <p id="resume-policy"></p>
+      <div class="tools"><button type="button" class="btn" id="resume-cancel" autofocus>取消</button>
+        <button type="submit" class="btn primary" id="resume-accept">开始转换</button></div>
+    </form>
+  </dialog>
   <dialog id="confirm-delete" aria-labelledby="delete-title" aria-describedby="delete-message">
     <h2 id="delete-title">删除转换任务？</h2>
     <p id="delete-message"></p>

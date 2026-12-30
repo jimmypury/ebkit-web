@@ -68,7 +68,7 @@ def test_remote_selected_explicitly_and_crop_requires_confirmation(tmp_path,monk
                     headers={'X-Ebkit':'1'}) as c:
         before = c.get('/api/settings').json()
         assert before['ocr']['engine']=='rapidocr'
-        assert {x['id'] for x in before['ocr']['engines']} == {'rapidocr','remote','deepseek-ocr-2','glm-ocr'}
+        assert {x['id'] for x in before['ocr']['engines']} == {'rapidocr','remote','deepseek-ocr-2','glm-ocr','hybrid'}
         c.headers['X-Ebkit-Settings'] = before['revision']
         vision = {'api_url':url,'api_key':'not-a-key','model':'my-vision'}
         probe = c.post('/api/test/ocr', json={'engine':'remote','vision':vision})

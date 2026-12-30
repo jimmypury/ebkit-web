@@ -1,0 +1,251 @@
+/* 全书质量检查面板。全部规则限定在 #quality-dialog 内，避免影响校订器与其它对话框。 */
+#quality-dialog {
+  width: min(920px, 95vw);
+  height: min(88dvh, 880px);
+  max-width: none;
+  max-height: none;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--line, #dde4de);
+  border-radius: 16px;
+  background: var(--paper, #fafaf6);
+  color: var(--ink, #193731);
+  box-shadow: 0 18px 60px rgba(12, 40, 34, .28);
+  overflow: hidden;
+}
+#quality-dialog[open] { display: flex; flex-direction: column; }
+#quality-dialog::backdrop { background: rgba(12, 40, 34, .45); }
+#quality-dialog * { box-sizing: border-box; }
+
+.quality-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 18px;
+  background: #fffffc;
+  border-bottom: 1px solid var(--line, #dde4de);
+}
+.quality-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; min-width: 0; }
+#quality-title { font-size: 18px; font-weight: 680; line-height: 1.35; white-space: nowrap; }
+.quality-meta { color: var(--muted, #60706c); font-size: 12px; overflow-wrap: anywhere; }
+.quality-close {
+  flex: none;
+  min-width: 38px;
+  min-height: 38px;
+  font-size: 22px;
+  line-height: 1;
+  padding: 0;
+  color: var(--muted, #60706c);
+}
+
+.quality-stats {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px 9px;
+  padding: 9px 18px;
+  background: #f4f9f6;
+  border-bottom: 1px solid var(--line, #dde4de);
+}
+.quality-stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 3px 10px;
+  border: 1px solid var(--line, #dde4de);
+  border-radius: 999px;
+  background: white;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #314941;
+  white-space: nowrap;
+}
+.quality-stat strong { font-size: 16px; font-weight: 720; color: var(--ink, #193731); font-variant-numeric: tabular-nums; }
+.quality-stat.danger strong { color: var(--red, #aa372e); }
+.quality-stat.good strong { color: var(--green, #116951); }
+.quality-sub { color: var(--muted, #60706c); font-size: 12px; }
+
+.quality-notices {
+  flex: none;
+  display: grid;
+  gap: 7px;
+  max-height: 27dvh;
+  overflow: auto;
+  padding: 9px 18px;
+  background: #fff8ee;
+  border-bottom: 1px solid #f0dfc6;
+  color: #5b3a1a;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.quality-notices.quality-error { background: #ffefe7; border-bottom-color: #f0c9bd; color: var(--red, #aa372e); }
+.quality-notice-group strong { display: block; font-size: 13px; font-weight: 650; }
+.quality-notice-group ul { margin: 2px 0 0; padding-left: 18px; display: grid; gap: 2px; }
+.quality-notice-group.quality-inline-error { color: var(--red, #aa372e); }
+
+.quality-filters {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 9px 18px;
+  background: white;
+  border-bottom: 1px solid var(--line, #dde4de);
+  font-size: 13px;
+}
+.quality-field { display: inline-flex; align-items: center; gap: 6px; color: var(--muted, #60706c); min-width: 0; }
+.quality-field > span { flex: none; white-space: nowrap; }
+.quality-field select {
+  flex: 1;
+  min-width: 0;
+  min-height: 34px;
+  padding: 4px 8px;
+  font-size: 13px;
+  max-width: 44vw;
+}
+.quality-only-unreviewed { white-space: nowrap; }
+.quality-clear { min-height: 32px; padding: 4px 8px; font-size: 12px; }
+.quality-count { margin-left: auto; color: var(--muted, #60706c); font-size: 12px; white-space: nowrap; }
+
+.quality-body { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+.quality-list {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 12px 14px 16px;
+  list-style: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  display: grid;
+  align-content: start;
+  gap: 8px;
+}
+.quality-empty {
+  margin: auto;
+  padding: 28px 22px;
+  max-width: 36em;
+  text-align: center;
+  color: var(--muted, #60706c);
+  font-size: 14px;
+  line-height: 1.75;
+}
+
+.quality-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 9px 9px 11px;
+  background: white;
+  border: 1px solid var(--line, #dde4de);
+  border-radius: 12px;
+  box-shadow: 0 1px 2px rgba(12, 69, 38, .04);
+}
+.quality-row:has(.quality-item[aria-current="true"]) {
+  border-color: #6fae95;
+  background: #f6fbf8;
+  box-shadow: 0 0 0 1px #6fae95;
+}
+.quality-item {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  min-height: 40px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  box-shadow: none;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.quality-item:not(:disabled):hover { background: #f1f7f4; }
+.quality-item-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-size: 12px; color: var(--muted, #60706c); }
+.quality-sev { padding: 1px 7px; border-radius: 999px; font-size: 12px; font-weight: 650; line-height: 1.7; }
+.quality-sev-high { background: #fdecea; color: var(--red, #aa372e); }
+.quality-sev-medium { background: #fff2e2; color: var(--orange, #96501b); }
+.quality-sev-low { background: #edf4ef; color: #486359; }
+.quality-cat { padding: 1px 7px; border-radius: 5px; background: #e9f3ee; color: var(--deep, #0c533f); font-weight: 600; }
+.quality-page { color: #314941; font-weight: 600; }
+.quality-tag { padding: 1px 7px; border-radius: 999px; background: var(--mint, #e7f3ed); color: var(--deep, #0c533f); font-weight: 600; }
+.quality-item-body { display: grid; gap: 2px; min-width: 0; }
+.quality-title { font-size: 14px; font-weight: 660; color: var(--ink, #193731); overflow-wrap: anywhere; }
+.quality-reason { font-size: 13px; line-height: 1.65; color: #3d514c; overflow-wrap: anywhere; }
+.quality-block { font-size: 12px; color: var(--muted, #60706c); font-variant-numeric: tabular-nums; }
+.quality-jump {
+  align-self: center;
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 13px;
+  white-space: nowrap;
+  color: var(--green, #116951);
+  border-color: #bdd6ca;
+  background: white;
+}
+
+.quality-foot {
+  flex: none;
+  display: grid;
+  gap: 7px;
+  padding: 9px 16px 11px;
+  background: #fffffc;
+  border-top: 1px solid var(--line, #dde4de);
+}
+.quality-nav, .quality-links { display: flex; flex-wrap: wrap; gap: 6px; }
+.quality-nav .btn { min-height: 38px; font-size: 13px; }
+.quality-links .btn { min-height: 32px; padding: 4px 10px; font-size: 12px; }
+.quality-links a[aria-disabled="true"] { opacity: .45; pointer-events: none; }
+.quality-note { margin: 0; line-height: 1.55; font-size: 12px; color: var(--muted, #60706c); }
+
+@media (max-width: 640px) {
+  #quality-dialog {
+    position: fixed;
+    inset: 0;
+    margin: 0;
+    width: 100vw;
+    height: 100dvh;
+    max-width: 100vw;
+    max-height: 100dvh;
+    border-radius: 0;
+    border: 0;
+  }
+  .quality-head { padding: 8px 12px; }
+  #quality-title { font-size: 16px; }
+  .quality-close { min-width: 44px; min-height: 44px; }
+  .quality-stats { padding: 7px 12px; gap: 5px 6px; }
+  .quality-stat { font-size: 12px; padding: 2px 8px; gap: 3px; }
+  .quality-stat strong { font-size: 15px; }
+  .quality-sub { font-size: 11px; }
+  .quality-notices { padding: 7px 12px; max-height: 22dvh; font-size: 12px; }
+  .quality-filters { padding: 8px 12px; gap: 7px 8px; }
+  .quality-field { flex: 1 1 calc(50% - 4px); min-width: 0; }
+  .quality-field > span { font-size: 12px; }
+  .quality-field select { width: auto; max-width: none; min-height: 42px; font-size: 14px; }
+  .quality-only-unreviewed { min-height: 42px; font-size: 13px; }
+  .quality-clear { min-height: 42px; padding: 6px 10px; font-size: 13px; }
+  .quality-count { width: 100%; margin-left: 0; font-size: 12px; white-space: normal; }
+  .quality-list { padding: 9px 9px 12px; gap: 7px; }
+  .quality-row { padding: 7px 7px 7px 9px; gap: 6px; }
+  .quality-item { min-height: 48px; padding: 6px 4px; }
+  .quality-title { font-size: 14px; }
+  .quality-reason { font-size: 13px; }
+  .quality-jump { min-height: 44px; padding: 8px 12px; }
+  .quality-foot { padding: 7px 10px 9px; gap: 6px; }
+  .quality-nav .btn, .quality-links .btn { min-height: 44px; padding-inline: 12px; font-size: 13px; flex: 1 1 auto; }
+  .quality-nav .btn.primary { flex-basis: 100%; }
+  .quality-note { font-size: 11px; }
+}
+
+@media (max-height: 560px) {
+  .quality-note { display: none; }
+  .quality-stats { padding-block: 5px; }
+  .quality-notices { max-height: 20dvh; }
+}

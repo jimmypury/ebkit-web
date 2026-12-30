@@ -145,6 +145,22 @@ def _split(line, targets):
     return result
 
 
+def core(text, *, anchor=False) -> str:
+    """Normalized comparison core (letters, digits and operators) for policy checks."""
+    return _line(text, anchor=anchor).core if isinstance(text, str) else ''
+
+
+def numeric_conflict(old, new) -> bool:
+    """True when numbers, units or operators differ between base text and a candidate.
+
+    The base side allows the limited 0/o correction used while aligning anchors
+    (``B00k782`` -> ``Book 782``), never a changed digit or operator.
+    """
+    if not isinstance(old, str) or not isinstance(new, str):
+        return False
+    return _SIGNIFICANT.findall(_line(old, anchor=True).core) != _SIGNIFICANT.findall(_line(new).core)
+
+
 def align_text(text: str, anchors: list[dict]) -> tuple[list[dict], int]:
     """Return one line per anchor and a match count, including unchanged matches."""
     result = [dict(row) for row in anchors]

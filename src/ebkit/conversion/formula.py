@@ -46,11 +46,12 @@ def accepted(result):
 
 
 class FormulaBook:
-    def __init__(self):
+    def __init__(self, checkpoints=None):
         self.reader = None
         self.available = installed()
         self.cache = {}
         self.entries = []
+        self.checkpoints = checkpoints
 
     def evaluate(self, source, *, inline=False, latex=None, mode='auto'):
         automatic = latex is None
@@ -131,7 +132,19 @@ class FormulaBook:
         latex = edit.get('latex') if mode != 'auto' else None
         key = hashlib.sha256(png).digest(), inline, mode, latex
         if key not in self.cache:
-            result, rendered = self.evaluate(png, inline=inline, latex=latex, mode=mode)
+            # Only auto-recognized crops can be shared between conversions. A human
+            # correction must always go through the server's render check again.
+            store = self.checkpoints if mode == 'auto' and self.available else None
+            ident = key[0].hex()
+            saved = store.get('formula', ident, inline) if store else None
+            if saved:
+                result = saved['result']
+                rendered = base64.b64decode(saved['preview'])
+            else:
+                result, rendered = self.evaluate(png, inline=inline, latex=latex, mode=mode)
+                if store and rendered and result['status'] in ('verified', 'review'):
+                    store.put('formula', {'result': result, 'preview': base64.b64encode(rendered).decode('ascii')},
+                              ident, inline)
             preview = None
             if rendered:
                 preview = image.with_name(image.stem + '-render.png')

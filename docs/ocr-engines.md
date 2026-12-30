@@ -1,6 +1,6 @@
 # ebkit Web 的 OCR 引擎选择与校订设计
 
-本文面向工作台用户、部署人员和维护者。范围包括 Web 上传、重试、本地重排、校订取字、引擎测试及转换报告。命令行书目建档保留原有配置和任务路由。公式识别仍使用 Pix2Text-MFR，版面引擎和目录决策分别设置。
+本文面向工作台用户、部署人员和维护者。范围包括 Web 上传、重试、本地重排、校订取字、引擎测试、智能混合识别、本地短暂占用与报告字段。命令行书目建档保留原有配置和任务路由。公式识别仍使用 Pix2Text-MFR，版面引擎和目录决策分别设置。
 
 ## 1. 选择合适的引擎
 
@@ -9,6 +9,7 @@
 | 引擎 | 建议用途 | 在本机运行的部分 | 需要注意 |
 | --- | --- | --- | --- |
 | RapidOCR | 中英文扫描书、大批量初稿 | ONNX Runtime 检测并转录文字行 | 随 Web 依赖安装，不需要密钥。相似字符和细小文字需抽查 |
+| 智能混合 | 想少手动挑页，又希望在难识别处借助专用模型 | 先用 RapidOCR 取行框和置信度；仅低置信度或异常文字时调用已安装的专用模型 | 需至少安装一款专用模型才有升级效果；没有时只用 RapidOCR 并在报告中说明。只在本机运行，不会外发远程 |
 | GLM-OCR | 尝试改善难识别文字、按框重读 | Q8_0 模型和视觉投影，共约 1.43 GB | 全书处理会额外用 RapidOCR 定位。整页处理慢于默认引擎 |
 | DeepSeek-OCR 2 | 对照另一款模型、校订疑难页面 | Q4_K_M 模型与 Q8_0 视觉投影，共约 2.46 GB | 采用第二代模型。输出有时含 Markdown，特殊格式需核对 |
 | 远程多模态 LLM | 使用自有视觉网关 | 本机渲染、检查返回行框和写入成品 | 需 OpenAI Chat 兼容的图片输入和 JSON 行坐标输出。可能按调用量计费 |
@@ -17,10 +18,12 @@
 
 1. 展开“本机引擎状态与安装”。未安装的本机选项会禁用。文件就绪只表明组件具备基本运行条件。
 2. 点“测试 OCR”。本地引擎在本机识别合成的 `BOOK 782` 图片。远程引擎向当前输入的网关发送合成图，还会检验坐标。测试禁用回退，不会保存设置或更改任务。匹配 `782` 只验证调用路径。
-3. 勾选“识别失败时改用本机 RapidOCR”可优先完成整本书。需要严格确认所选引擎工作时，可关闭整页回退，先试一两页。关闭该开关仍会保留未匹配行的本机识别结果。
+3. 勾选“识别失败时改用本机 RapidOCR”可优先完成整本书。需要严格确认所选引擎工作时，可关闭整页回退，先试一两页。关闭该开关后，本机专用模型失败会中止任务并指出页码与原因；关闭该开关仍会保留未匹配行的本机识别结果。**本机短暂占用（默认最多等待 20 秒）或单页超时只影响该页**，下一页会重新尝试原引擎；模型/运行程序缺失或权重损坏等永久故障且开启回退时，本书余下页改用 RapidOCR；远程调用失败会停止本书后续外发。
 4. 点“保存设置”。加入队列的任务继续使用提交时的配置。之后上传及普通重试使用最新设置，已完成版本不会自动重写。**选中远程并保存后，上传及普通重试会自动发送需要 OCR 的整页 JPEG，不再逐页询问。**
 
-**完全离线处理**需要选本机 OCR，同时关闭目录决策。目录决策若开启，仍可能独立发送候选标题、层级和物理页码。“本地重排”及其重试都会强制去掉两路远程配置。重排读取已生成的 PDF，其可用文字层会被复用。要对原始无文字扫描件换引擎重识别，应重新上传原始文件。要修正局部错误，直接按框取字即可。
+选择“智能混合”时只在本机运行：RapidOCR 先识字，只有低置信度或异常字符才升级到已安装的专用模型（优先 GLM-OCR，其次 DeepSeek-OCR 2）；没有可用专用模型时只使用 RapidOCR 并在报告与警告中说明。它不会因为工作台启用了远程识图而发送页面。
+
+**完全离线处理**需要选本机 OCR（RapidOCR、智能混合或已安装的专用模型），同时关闭目录决策。目录决策若开启，仍可能独立发送候选标题、层级和物理页码。“本地重排”及其重试都会强制去掉两路远程配置。重排读取已生成的 PDF，其可用文字层会被复用。要对原始无文字扫描件换引擎重识别，应重新上传原始文件。要修正局部错误，直接按框取字即可。
 
 ## 2. 识别流程与坐标
 
@@ -30,6 +33,13 @@ flowchart TD
   T -->|可用| N[保留原生文字和位置]
   T -->|缺失或异常| E{任务提交时的 OCR 选择}
   E -->|RapidOCR| A[本机逐行文字与坐标]
+  E -->|智能混合| H[RapidOCR 取行框与置信度]
+  H -->|高置信且无异常| A
+  H -->|低置信度或异常字符| Q{已安装可用专用模型？}
+  Q -->|否| A2[保留 RapidOCR 并在报告说明]
+  Q -->|是| B2[本机专用模型转录整页]
+  B2 -->|失败或对齐不可靠| F
+  B2 --> C2[保守合并：仅替换低分/异常行，保留高可信与数字]
   E -->|两种专用模型| B[本机转录整页并用 RapidOCR 定位]
   B --> C[按阅读顺序匹配并保留未匹配行]
   E -->|远程多模态| D[校验 JSON 文本与坐标]
@@ -40,7 +50,9 @@ flowchart TD
   F -->|否| X[中止并给出原因]
   A --> O[排除与原生文字重叠的行]
   C -->|有匹配| O
+  C2 --> O
   D -->|有效| O
+  A2 --> O
   O --> W[写入不可见 PDF 文字层]
   W --> R[页面分析、目录、EPUB 与校订快照]
   N --> R
@@ -63,11 +75,29 @@ flowchart TD
 
 因此，专用引擎整页结果可能同时含模型转录和 RapidOCR 原文。`matched_lines` 包含两种引擎输出一致的行，不能当成改正错字的数量。金额、页码、公式、专名和编号应优先人工核对。
 
+### 智能混合如何升级与保守合并
+
+“智能混合”只在本机工作，整书、手动选区和自动取字使用同一套策略（常量与入口在 `ebkit.conversion.ocr`）：
+
+1. 扫描页先用 RapidOCR 取行框、文字与置信度（原始分数，范围 0～1；低于 0.50 的行在进入行列表前已丢弃）。
+2. 满足任一条件才考虑升级：有行置信度低于 `LOW_CONFIDENCE`（当前 0.80）；或有行含异常字符（替换字符 `U+FFFD`、私用区字符、控制字符、空框 `□`/`▯` 等，见 `SUSPICIOUS_RE`）。同时至少要有一行规范化后不少于 4 个字符，才算存在“可对齐的候选”；只有一两个字符的选区不会调用专用模型。
+3. 没有低置信度或异常字符的页面直接沿用 RapidOCR，不启动专用模型，也不增加耗时。专用引擎由 `ocr.hybrid_engine()` 选择：优先 GLM-OCR（更小），其次 DeepSeek-OCR 2；要求 RapidOCR 可用、llama.cpp 运行程序通过校验且该模型的权重文件完整。高置信度页面的跳过不会阻止同一本书中后续低置信度页面升级。
+4. 需要升级但本机没有可用专用模型时，保留 RapidOCR 基础结果并记录 `hybrid_outcome: "no_specialist"`，在任务警告和选区 `warning` 中说明；这不视为错误。安装专用模型后，缓存键随 `hybrid_engine()` 的结果变化而重算。
+5. 专用模型转录整页后仍用 RapidOCR 行框定位。若匹配行数为 0 或不足基础行数的一半，视为无法可靠对齐：保留全部基础文字并记录一项 `unreliable_alignment`，不写入不可信的替换。
+6. 对齐可靠时逐行比较，**始终保留原行框**。只有基础行本身低置信或含异常字符，且专用文字不改变数字、单位或运算符、也不引入新的异常字符时，才采用专用文字。以下差异一律保留基础文字并记入不确定项：
+   - `high_confidence_diff`：专用模型改动了高可信且无异常字符的行（“保留高可信文字”）。
+   - `digit_conflict`：数字、单位或运算符不一致；仅允许原行夹在拉丁字母间的有限 `0`/`o` 纠正（如 `B00k782`→`Book 782`），`A0B`→`AOB`、`782`→`783` 等均拒绝。
+   - `suspicious_candidate`：专用候选引入了异常字符。
+
+因此，混合页的**实际引擎** `engine` 只有在至少采纳一行专用文字时才是专用引擎 ID，否则是 `rapidocr`；`matched_lines` 记录对齐行数，`upgraded` 表示是否实际采纳，`uncertain`/`uncertain_items` 记录保守保留的差异（最多 20 项，不含正文文字，仅含类型、基础行号、千分比行框与置信度）。
+
+该模式不会自动外发：即使工作台启用了远程识图或目录决策，混合模式也不会调用远程 OCR；目录决策仍按独立配置生效。选区按框取字或自动 OCR 使用同一策略，返回实际 `engine`（`rapidocr` 或专用 ID）、`requested: "hybrid"`、`upgraded` 与 `reason`；无专用模型、回退或存在风险差异时在 `warning` 中提示。检查点按实际可用模型和 `HYBRID_POLICY_VERSION` 区分；本页回退或专用模型被停用时不写入 OCR 检查点，下次任务会重新尝试升级。
+
 ### 校订选区
 
 选中识别框后点“按框取字”或“提取文字”。“读取文字层”只读本机 PDF。新建文字框先读 PDF，未取到字时按设置启动本机 OCR。选区 OCR 使用同一套已安装引擎，用户给出的框就是位置，专用模型可以直接返回转录结果，无需整页行匹配。预览可能保留 Markdown，核对后再点应用。修改、保存和导出仍遵循校订版本规则。
 
-移动、缩放、重画或更改区域类型后，校订器按每个框最后一次变更计时，默认等待 2 秒再识别。可在“自动 OCR”中单独设定本机引擎和等待时间。自动请求仅使用本机引擎，工作台选择远程时默认用 RapidOCR。普通文字更新后可撤销，手工校文和图表只给出候选。详见[调整后自动识别](web-conversion.md#调整后自动识别)。
+移动、缩放、重画或更改区域类型后，校订器按每个框最后一次变更计时，默认等待 2 秒再识别。可在“自动 OCR”中单独设定本机引擎和等待时间。自动请求仅使用本机引擎，工作台选择远程时默认用 RapidOCR；工作台选择智能混合时，“跟随工作台”会用智能混合。普通文字更新后可撤销，手工校文和图表只给出候选。详见[调整后自动识别](web-conversion.md#调整后自动识别)。
 
 全书使用远程 OCR 时，校订弹窗仍默认选 RapidOCR。只有已启用远程 OCR 才显示远程选项。每次点击“远程 OCR”需再次确认目的地址、模型和计费风险。确认后仅发送本次裁片，不附带原始文件、页外图像或其他段落。切换设置、取消确认或关闭预览都不会自动重发。校订导出不重新调用远程 OCR。
 
@@ -103,7 +133,18 @@ ebkit-ocr status
 
 安装程序按固定大小和 SHA-256 校验权重对，下载中断可重复执行安装命令。未验证文件保留为 `.partial`，不会用于推理。使用固定运行包时校验压缩包和入口程序。运行 `status` 可完整检查权重摘要。Web 列表仅快速查看文件和运行条件，首次推理时再次校验所选权重。模型许可分别见上游 GLM-OCR 的 MIT 与 DeepSeek-OCR 2 的 Apache-2.0 条款，分发量化文件时另须核对对应仓库声明。
 
-两个专用模型各自通过本地进程执行。每次处理一张图，最多 6 个 CPU 线程、4096 上下文、1800 个生成 token、120 秒推理时间。使用离线参数，转换不访问模型下载站点。POSIX 上并发加载同一运行程序时只允许一个专用推理进程工作，其他请求按忙碌错误处理。长扫描件建议先测代表页，模型启动、内存、字符密度和版面复杂度均会影响耗时。长页有输出不完整的可能。
+两个专用模型默认各自通过本地短进程执行。每次处理一张图，最多 6 个 CPU 线程、4096 上下文、1800 个生成 token、120 秒推理时间。使用离线参数，转换不访问模型下载站点。长扫描件建议先测代表页，模型启动、内存、字符密度和版面复杂度均会影响耗时。长页有输出不完整的可能。
+
+### 占用、超时与资源释放
+
+POSIX 上同一 llama.cpp 运行程序同时只允许一个专用推理进程工作，避免并发加载两个大型模型。其他请求（整书页、手动选区、自动 OCR、测试按钮）先在 `EBKIT_OCR_LOCK_WAIT` 内等待，默认 20 秒；设为 `0` 表示立即失败。等待结束仍忙或单页推理超过 120 秒时，按“本机短暂占用”处理：
+
+- 允许回退时只影响该页：保留/改用 RapidOCR 基础结果，本页 `fallback` 为真，**下一页重新尝试原引擎**；不会停用本书后续页。
+- 关闭回退时任务中止，错误信息指出失败页码、引擎与原因，例如 `第 3 页 GLM-OCR 失败，未允许回退。本机专用 OCR 正在处理其他请求，请稍后重试`。
+- 模型或运行程序缺失、权重 SHA-256 校验损坏、非超时的子进程失败和空/非法输出属于永久或结果类错误：允许回退时本书余下页改用 RapidOCR（空输出在混合模式中只视为该页结果未采用，下一页仍重试）；远程调用失败则始终停止本书后续外发，避免重复请求。
+- 每次处理一张图的推理进程在超时或取消后被回收。整书转换用 `contextlib.closing(reader)` 管理 `ocr.Reader`：`Reader.close()` 幂等，释放已创建的本地转录器（若支持 `close()`，例如可选常驻推理进程）并置空；测试按钮与选区也复用同一资源限制。
+
+可选常驻推理默认关闭。在模型设置里勾选“内存充足时，在本书内复用专用模型”即可启用。尚未明确保存开关时使用 `EBKIT_OCR_RESIDENT` 环境偏好，设为 `1` 表示启用。缺少可用运行程序或内存不足时逐页加载。安装和资源要求见[常驻推理说明](resident.md)。
 
 ## 4. Web 接口契约
 
@@ -111,17 +152,25 @@ ebkit-ocr status
 
 | 路径 | 用途 |
 | --- | --- |
-| `GET /api/settings` | 返回 `revision`、`ocr.engine`、`ocr.fallback`、`ocr.engines`、`vision`、`decision` 和 `layout`。引擎项包含 `id`、`name`、`available`、`detail` 和 `install`。远程项表示可配置，连接是否成功需实测 |
-| `PUT /api/settings` | 部分更新 OCR、版面或目录决策。新版本号随成功保存返回。缺失依赖、未知引擎、设置冲突返回 400 |
-| `POST /api/test/ocr` | 指定 `engine`，远程测试还可附带未保存的 `vision`。成功返回 `ok` 和 `message`，不改变已保存设置 |
+| `GET /api/settings` | 返回 `revision`、`ocr.engine`、`ocr.fallback`、`ocr.engines`、`vision`、`decision` 和 `layout`。引擎项包含 `id`、`name`、`available`、`detail` 和 `install`；其中 `hybrid` 项表示本机混合，`available` 取决于 RapidOCR，`detail` 会说明当前自动选中的专用模型或“未安装可用的专用模型”。远程项表示可配置，连接是否成功需实测 |
+| `PUT /api/settings` | 部分更新 OCR、版面或目录决策。`ocr.resident` 可显式提交布尔值覆盖环境偏好，`ocr.server_available` 仅用于读取状态。新版本号随成功保存返回。缺失依赖、未知引擎、设置冲突返回 400 |
+| `POST /api/test/ocr` | 指定 `engine`，远程测试还可附带未保存的 `vision`。成功返回 `ok` 和 `message`，不改变已保存设置。`hybrid` 在合成图上验证 `782` 并说明实际使用的引擎 |
 | `POST /api/jobs` | 原有文件上传协议不变，服务端创建不可由后续修改影响的配置快照 |
+| `POST /api/jobs/{id}/retry` | 继续中断或失败任务，复用可用的检查点。需要远程服务时，确认后携带 `X-Ebkit-Confirm-Remote: 1` |
+| `POST /api/jobs/{id}/incremental` | 从原始上传创建新任务。请求包含 `pages` 字符串，如 `2, 5-8`，留空自动复用。涉及远程服务时需在用户确认后附上 `confirm_remote: true`。同时检查 `X-Ebkit-Settings` |
 | `POST /api/jobs/{id}/reflow` | 强制本机重排。若全书配置为远程，此处使用 RapidOCR。选中本机专用模型时保留该选择 |
-| `POST /api/jobs/{id}/proof/pages/{n}/extract` | 读取文字层或预览选区 OCR。页码从 1 开始，返回 `text`、`mode`，OCR 另含实际 `engine` 和可选 `warning`。取字不会写入草稿 |
+| `POST /api/jobs/{id}/proof/pages/{n}/extract` | 读取文字层或预览选区 OCR。页码从 1 开始，返回 `text`、`mode`，OCR 另含实际 `engine`、`requested` 和可选 `warning`；混合模式另有 `upgraded`、`reason`，以及可选的 `local_path`/`local_notice`。取字不会写入草稿 |
 
-**保存本地选择**时可只提交 OCR 对象。引擎 ID 为 `rapidocr`、`glm-ocr`、`deepseek-ocr-2`、`remote`。默认允许回退。
+**保存本地选择**时可只提交 OCR 对象。引擎 ID 为 `rapidocr`、`hybrid`、`glm-ocr`、`deepseek-ocr-2`、`remote`。默认允许回退。
 
 ```json
 {"ocr":{"engine":"glm-ocr","fallback":true}}
+```
+
+**智能混合**同样只提交 OCR 对象，只在本机运行，保存时不需要远程配置；若此前启用了远程识图，切换到混合会同时关闭远程识图开关（目录决策不受影响）。`fallback: false` 只约束“升级已触发但专用模型失败/结果不可用”的情况：此时中止并指出页码；没有安装专用模型不是错误，仍使用 RapidOCR 基础结果。查询设置时 `ocr.engines` 中 `hybrid.detail` 会说明当前自动选中的专用模型。
+
+```json
+{"ocr":{"engine":"hybrid","fallback":true}}
 ```
 
 **远程设置示例**使用占位符，不要将真实密钥提交到代码仓库。`vision.enabled` 与 `ocr.engine` 必须一致。旧客户端只传 `vision.enabled` 仍可切换远程识图。两种开关冲突时拒绝整次更新。`decision` 单独保存，示例明确关闭目录决策。
@@ -155,20 +204,29 @@ ebkit-ocr status
 | 原生文字足够 | 跳过 OCR，任务可显示零次调用 |
 | 没有本机行框 | 跳过专用整页转录，保留原图，可手动画框取字 |
 | 专用结果部分匹配 | 匹配行采用模型文字，其余行沿用 RapidOCR。按专用引擎参与的一页统计 |
-| 远程返回空行数组或专用输出无法对齐 | 开启回退则该页使用 RapidOCR，下一页仍可尝试所选引擎；关闭时中止并提示页码 |
-| 连接失败、协议错误或专用引擎抛出推理错误 | 开启回退则本书余下页面改用 RapidOCR，关闭时中止。不会从本机自动改为远程 |
-| 选区失败 | 允许回退时展示实际引擎和警告。关闭回退时保留原预览，可换引擎再试 |
+| 本机专用暂时占用（锁等待 20 秒后仍忙）或单页超时 | 开启回退则仅该页保留/改用 RapidOCR，下一页仍重试所选引擎；关闭时中止并指出页码与原因 |
+| 模型/运行程序缺失、校验损坏或非超时永久推理失败 | 开启回退则本书余下页面改用 RapidOCR；关闭时中止并指出页码。不会从本机自动改为远程 |
+| 远程返回空行数组、连接失败或协议错误 | 开启回退则该页起本书余下页面改用 RapidOCR，并停止后续外发；关闭时中止并提示页码 |
+| 混合模式没有可用专用模型 | 保留 RapidOCR 基础结果，`hybrid_outcome: "no_specialist"`，警告一次；不报错 |
+| 混合升级失败、空输出、无法对齐或对齐不可靠 | 保留 RapidOCR 基础结果并记录原因/不确定项；短暂占用、空输出、无法对齐时下一页仍重试；永久失败后本书余下页不再尝试专用模型。回退页不写检查点 |
+| 混合结果出现高可信差异、数字冲突或异常候选 | 保留基础文字并写入 `uncertain_items`，交质量中心复核 |
+| 选区失败 | 允许回退时展示实际引擎和警告。关闭回退时保留原预览，可换引擎再试。混合选区与整书用同一策略，并给出 `warning` 说明基础路径或保守保留 |
 
-任务列表在尝试 OCR 后显示所选引擎、实际使用页数和回退情况。下载报告中的 `ocr_summary` 记录 `engine`、`fallback`、`attempted`、`used` 和 `fallback_pages`。`ocr_details` 按物理页记录请求、实际引擎、输出行数、匹配行数、行框数和回退原因。未触发 OCR 的页不在明细中。`ocr_page_numbers` 只统计实际写入新文字层的页。`vision_calls`、`vision_attempted_pages` 和 `vision_page_numbers` 只涉及本次整书远程识图。单次测试和校订选区的调用单独发生，不计入原任务报告。
+任务列表在尝试 OCR 后显示所选引擎、实际使用页数和回退情况。下载报告（任务 `output/report.json`）中的字段如下，旧任务缺少新字段时视为未知：
+
+- `ocr_summary`：`engine`（请求的引擎）、`fallback`、`attempted`（仅本次真实尝试的页数，缓存命中不计）、`used`（按实际引擎统计 `lines>0` 的页，含缓存命中页）、`fallback_pages`、`cached_pages`、`low_confidence_threshold`（当前 0.80）、`low_confidence_pages`、`suspicious_pages`、`upgraded_pages`、`uncertain_pages`。仅混合模式另有 `hybrid` 对象：`policy`（`HYBRID_POLICY_VERSION`）、`specialist`（实际选中的专用模型 ID 或 `null`）、`upgraded_pages`、`reviewed_pages`、`skipped_pages`、`no_specialist_pages`、`disabled_pages`、`fallback_pages`、`low_confidence_pages`、`suspicious_pages`、`uncertain_pages`；其他引擎的 `hybrid` 为 `null`。
+- `ocr_details`：按物理页记录 `requested`、`engine`（实际产出最终文字的引擎；`none` 表示未识别到文字）、`attempted`、`fallback`、`matched_lines`、`lines`、`anchor_lines`、`reason`（中文说明，异常或混合页更完整）、`low_confidence`（基础 RapidOCR 行中低于阈值的行数）、`min_confidence`（最低基础置信度或 `null`）、`suspicious`（最终文字中含异常字符的行数）。混合页另有 `specialist`、`upgraded`、`upgrade_reasons`（`low_confidence` / `suspicious`）、`hybrid_outcome`（`upgraded`：采纳了专用文字；`reviewed`：专用模型跑过但未改动基础文字（一致或差异被保守拒绝）；`skipped`：无需升级或可对齐内容不足；`no_specialist`：无可用专用模型；`disabled`：先前永久失败后本书不再尝试；`fallback`：升级尝试失败/空结果/对齐不可靠而保留基础结果）、`uncertain` 与 `uncertain_items`。`uncertain_items` 最多 20 项，每项仅 `kind`、`index`、`box`、`confidence`，不包含正文文字。缓存命中页保留原事件并标记 `cached: true`、`attempted: false`。启用常驻推理时，事件还可能带 `local_path`（`resident` 或 `short`）和 `local_notice`（中文回退说明，如低内存改用短进程）。
+- `ocr_page_numbers` 只统计实际写入新文字层的页。`vision_calls`、`vision_attempted_pages` 和 `vision_page_numbers` 只涉及本次整书远程识图；混合模式恒为 0。单次测试和校订选区的调用单独发生，不计入原任务报告。
+- 质量检查中心只读取报告与当前校订草稿，据上述字段生成低置信度、异常字符、识别回退、混合升级/不确定项与无专用模型提示，不会因此调用远程或重新识别。
 
 部署后先用三行中英文图片验证。对每个本机引擎运行合成图测试，切换引擎后保存并刷新。上传原始扫描图片 ZIP，检查报告中没有意外回退，再逐行核对 PDF、EPUB 和原图。另用输入含数字变化的样例确认不强行替换原数字。远程回归在本机回环服务器验证请求结构、密钥隔离、版本冲突和逐次确认，不需要真实网关或用户书籍。
 
 ```bash
 python -m pip install -e '.[web,dev]'
-python -m pytest tests/unit/test_ocr_alignment.py tests/integration/test_ocr_engines.py tests/e2e/test_ocr_web.py
+python -m pytest tests/unit/test_ocr_alignment.py tests/integration/test_ocr_engines.py tests/integration/test_hybrid_ocr.py tests/e2e/test_ocr_web.py
 python -m pip install playwright
 python -m playwright install chromium  # 已配置 EBKIT_TEST_CHROMIUM 时可跳过这一行
 python -m pytest tests/e2e/test_ocr_browser.py
 ```
 
-真实专用模型用例需要已安装权重。浏览器用例必须安装 Python 包 `playwright`，另需 Playwright Chromium 或用 `EBKIT_TEST_CHROMIUM` 指定已有 Chromium 路径。缺少可选组件时相应测试跳过。合成样本只验证处理链路，不能代表所有语言、扫描质量和版式的识别准确率。
+`tests/integration/test_hybrid_ocr.py` 用内存替身覆盖混合阈值、高可信/数字保护、无专用模型、短暂占用与超时、严格模式、永久故障、远程不外发、选区、报告字段与检查点重试，不需要权重或真实模型。真实专用模型用例需要已安装权重和运行程序，锁被其他进程占用时严格模式用例可能因等待超时而失败，重跑即可；默认的整书混合升级用例也可在本机有可用模型时手动验证。浏览器用例必须安装 Python 包 `playwright`，另需 Playwright Chromium 或用 `EBKIT_TEST_CHROMIUM` 指定已有 Chromium 路径。缺少可选组件时相应测试跳过。合成样本只验证处理链路，不能代表所有语言、扫描质量和版式的识别准确率。

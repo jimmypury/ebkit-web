@@ -166,6 +166,26 @@ def create_app(home: Path | None = None, env: Path | None = None):
     def detail(ident: str):
         return find(ident)
 
+    @app.post('/api/jobs/{ident}/incremental', status_code=202)
+    async def incremental(ident: str, request: Request):
+        body = await _json(request)
+        if not isinstance(body, dict):
+            raise HTTPException(400, '请提交增量转换选项')
+        job = find(ident)
+        with settings.lock:
+            require_current(request)
+            config = settings.snapshot(local=bool(job.get('local_reflow')))
+        if ('vision' in config or 'decision' in config) and body.get('confirm_remote') is not True:
+            raise HTTPException(400, '请确认增量任务使用远程服务及可能重复计费')
+        try:
+            return await run_in_threadpool(jobs.incremental, ident, config, body.get('pages', ''))
+        except KeyError:
+            raise HTTPException(404, '原任务不存在') from None
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from None
+        except OSError:
+            raise HTTPException(507, '无法复制检查点，请检查磁盘空间和任务目录权限') from None
+
     @app.post('/api/jobs/{ident}/{action}')
     def manage(ident: str, action: str, request: Request):
         with jobs.lock:
@@ -180,7 +200,10 @@ def create_app(home: Path | None = None, env: Path | None = None):
                         return jobs.submit(ident, job['name'], settings.snapshot(local=True), local_reflow=True)
                     with settings.lock:
                         require_current(request)
-                        return jobs.submit(ident, job['name'], settings.snapshot())
+                        config = settings.snapshot()
+                        if ('vision' in config or 'decision' in config) and request.headers.get('x-ebkit-confirm-remote') != '1':
+                            raise HTTPException(400, '请先确认继续转换可能产生远程费用')
+                        return jobs.submit(ident, job['name'], config)
             except ValueError as exc:
                 raise HTTPException(409, str(exc)) from None
         raise HTTPException(404, '不支持的任务操作')

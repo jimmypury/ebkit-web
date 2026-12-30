@@ -7,7 +7,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from ebkit.conversion import ocr
+from ebkit.conversion import ocr, ocr_model
 from ebkit.conversion.models import ModelError, normalize_url
 from ebkit.conversion.layout_model import MODELS, status as layout_status
 from ebkit.infra.jsonio import atomic_write_text
@@ -67,7 +67,9 @@ class Settings:
         with self.lock:
             out = {'local_ocr': find_spec('rapidocr_onnxruntime') is not None, 'revision': self.revision}
             out['layout'] = layout_status(self.layout)
-            out['ocr'] = {**self.ocr, 'engines': ocr.choices()}
+            out['ocr'] = {**self.ocr, 'engines': ocr.choices(),
+                          'resident': self.ocr.get('resident', ocr_model.resident_requested()),
+                          'server_available': bool(ocr_model.llama_server())}
             for role, cfg in self.data.items():
                 out[role] = {k: cfg[k] for k in ('enabled', 'model', 'api_url')}
                 out[role]['key_set'] = bool(self._key(cfg))
@@ -107,13 +109,19 @@ class Settings:
         return cfg
 
     def _policy(self, data):
-        if not isinstance(data, dict) or set(data) - {'engine', 'fallback'}:
+        if not isinstance(data, dict) or set(data) - {'engine', 'fallback', 'resident'}:
             raise ModelError('OCR 设置格式不正确')
         engine = ocr.validate(data.get('engine', self.ocr['engine']))
         fallback = data.get('fallback', self.ocr['fallback'])
         if type(fallback) is not bool:
             raise ModelError('OCR 回退开关必须是布尔值')
-        return {'engine': engine, 'fallback': fallback}
+        policy = {'engine': engine, 'fallback': fallback}
+        if 'resident' in data or 'resident' in self.ocr:
+            value = data.get('resident', self.ocr.get('resident'))
+            if type(value) is not bool:
+                raise ModelError('复用本机专用模型的选项必须是布尔值')
+            policy['resident'] = value
+        return policy
 
     def save(self, body: dict) -> dict:
         with self.lock:

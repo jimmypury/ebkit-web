@@ -6,17 +6,20 @@ import re
 import statistics
 import tempfile
 import zipfile
+from contextlib import closing
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import fitz
 
 from . import models, ocr
+from .checkpoints import Checkpoints
+from .coverage import assess, deduplicate
 from .epub import write_epub
 from .formula import FormulaBook
 from .ingest import InputError, open_book
 from .layout import native_line, page_layout, prepare_flow
-from .layout_model import LayoutReader
+from .layout_model import Detection, LayoutReader
 from .margins import MarginIndex
 from .outline import build_outline
 
@@ -34,9 +37,9 @@ class LocalReader:
         for corners, text, confidence in results or []:
             xs, ys = zip(*corners)
             if text.strip() and confidence >= 0.50:
-                lines.append({'text': text.strip(), 'box': [
-                    min(xs)*1000/width, min(ys)*1000/height,
-                    max(xs)*1000/width, max(ys)*1000/height,
+                lines.append({'text': text.strip(), 'confidence': float(confidence), 'box': [
+                    float(min(xs)*1000/width), float(min(ys)*1000/height),
+                    float(max(xs)*1000/width), float(max(ys)*1000/height),
                 ]})
         return lines
 
@@ -102,27 +105,28 @@ def _render(page, edge):
 
 
 def _overlay(page, rows, native, font):
+    from .pdf_text import _writer_matrix
+
     writer = fitz.TextWriter(page.rect)
     added = []
-    for row in rows:
+    # OCR and human edits use the displayed page. Keep the PDF's original
+    # rotation and annotations intact, and return native-space boxes to layout.
+    for row in deduplicate(page, rows, native) if native else rows:
         text = ''.join(c for c in row['text'] if c.isprintable() or c == '\u3000').strip()
         x, y, right, bottom = row['box']
         box = fitz.Rect(x*page.rect.width/1000, y*page.rect.height/1000,
                         right*page.rect.width/1000, bottom*page.rect.height/1000) & page.rect
-        if not text or box.is_empty or any(
-                (box & rect).get_area() > 0.45 * min(box.get_area(), rect.get_area())
-                for _, _, rect in native):
+        if not text or box.is_empty:
             continue
         size = min(box.height / (font.ascender - font.descender),
                    box.width / max(font.text_length(text, fontsize=1), 0.1))
         if size <= 0:
             continue
         writer.append((box.x0, box.y0 + font.ascender * size), text, font=font, fontsize=size)
-        added.append((text, size, box))
+        added.append((text, size, box * page.derotation_matrix))
     if added:
-        # 旋转归一化或源页的 cm 变换不能传递给新写入的文字层。
         page.wrap_contents()
-        writer.write_text(page, render_mode=3)
+        writer.write_text(page, render_mode=3, matrix=_writer_matrix(page))
     return added
 
 
@@ -190,12 +194,116 @@ def _verify_epub(path, count, toc, expected_math=None):
             raise InputError('EPUB 页面或目录链接未通过回读检查')
 
 
-def convert(source: Path, out: Path, name: str, config: dict, progress, *, layout_engine='auto') -> dict:
+def _inspect_page(page, index, cache):
+    saved = cache.get('native', index)
+    if saved is not None:
+        lines = [(t, s, fitz.Rect(box)) for t, s, box in saved['lines']]
+        return lines, saved['images'], saved['coverage']
+    lines = _native(page)
+    images = page.get_image_info()
+    coverage = assess(page, lines, images)
+    cache.put('native', dict(lines=[(t, s, list(box)) for t, s, box in lines], coverage=coverage,
+                             images=[{'bbox': list(im['bbox'])} for im in images]), index)
+    return lines, images, coverage
+
+
+def _detect(page, index, detector, cache):
+    if detector.engine == 'rules':
+        return []
+    params = [detector.engine, page.rotation]
+    saved = cache.get('layout', index, params)
+    if saved is not None:
+        detector.pages += 1
+        return [Detection(name, score, fitz.Rect(box)) for name, score, box in saved]
+    before = detector.pages
+    found = detector.detect(page, _render)
+    if detector.pages > before:
+        cache.put('layout', [(d.label, d.score, list(d.box)) for d in found], index, params)
+    return found
+
+
+def _fill_unread_lines(page, rows, rapid, coverage, event):
+    """Use bounded local crops when the full-page detector skipped visible text."""
+    boxes = coverage.get('uncovered_boxes', ())
+    if not boxes:
+        return
+    width, height = page.rect.width, page.rect.height
+    scale = fitz.Matrix(width / 1000, height / 1000)
+    known = [fitz.Rect(row['box']) * scale for row in rows]
+    attempts = found = missing = 0
+    for coords in boxes:
+        target = fitz.Rect(coords) * scale
+        if target.is_empty or any((target & rect).get_area() >= target.get_area() * .2 for rect in known):
+            continue
+        missing += 1
+        if attempts >= 8:
+            continue
+        attempts += 1
+        h = target.height
+        clip = (target + (-.8*h, -.5*h, .8*h, .5*h)) & page.rect
+        zoom = min(6, 32 / h, 1800 / max(clip.width, clip.height))
+        pix = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), clip=clip, alpha=False,
+                              colorspace=fitz.csRGB, annots=False)
+        if pix.width < 8 or pix.height < 8:
+            continue
+        candidates = rapid(pix.tobytes('png'), pix.width, pix.height)
+        matched = False
+        for row in candidates:
+            region = fitz.Rect(row['box']) * fitz.Matrix(pix.width/1000, pix.height/1000)
+            region = (region + (pix.x, pix.y, pix.x, pix.y)) * fitz.Matrix(1/zoom, 1/zoom)
+            region &= page.rect
+            if (region.is_empty or (target & region).get_area() < .35 * region.get_area()
+                    or any((region & rect).get_area() > .45 * region.get_area() for rect in known)):
+                continue
+            known.append(region)
+            rows.append(dict(row, box=list(region * fitz.Matrix(1000/width, 1000/height))))
+            found += 1
+            matched = True
+        missing -= int(matched)
+    event.update(crop_attempts=attempts, crop_lines=found, unresolved_lines=missing)
+    if found:
+        event.update(ocr.row_stats(rows))
+    if found and event['engine'] == 'none':
+        event['engine'] = 'rapidocr'
+
+
+def _recognize(page, index, reader, cache, warnings, coverage, *, local_only):
+    # Supplemental checks on pages previously considered complete never expand
+    # the set of pages sent to an external service.
+    params = [local_only, page.rotation]
+    saved = cache.get('ocr', index, params)
+    if saved is not None:
+        reader.events.append(dict(saved['event'], cached=True, attempted=False))
+        return saved['rows']
+    pix = _render(page, 2000)
+    image = pix.tobytes('jpeg', jpg_quality=91)
+    try:
+        if local_only:
+            with ocr.Reader({}, reader.rapid) as local:
+                rows = local.page(image, pix.width, pix.height, index, warnings)
+                reader.events.append(dict(local.events[-1], supplement=True))
+        else:
+            rows = reader.page(image, pix.width, pix.height, index, warnings)
+    except models.ModelError as error:
+        raise InputError(str(error)) from None
+    event = reader.events[-1]
+    if coverage['supplement']:
+        _fill_unread_lines(page, rows, reader.rapid, coverage, event)
+    if not event['fallback']:
+        cache.put('ocr', dict(rows=rows, event=event), index, params)
+    return rows
+
+
+def convert(source: Path, out: Path, name: str, config: dict, progress, *, layout_engine='auto',
+            checkpoint_dir: Path | None = None, refresh_pages=()) -> dict:
     warnings = []
     counts = {'vision_calls': 0, 'decision_calls': 0}
     missed, added_pages, remote_pages, attempted = [], [], [], []
     reader = ocr.Reader(config, LocalReader())
-    formulas = FormulaBook()
+    cache = Checkpoints(checkpoint_dir, source, config, reader.engine)
+    formulas = FormulaBook(cache if checkpoint_dir else None)
+    refresh = set(refresh_pages)
+    coverage_pages = []
     font = None
     pages = []
     outline_pages = []
@@ -205,11 +313,16 @@ def convert(source: Path, out: Path, name: str, config: dict, progress, *, layou
         progress(1 + int(i * 9 / total), f'整理图片 {i} / {total}')
 
     def decide(candidates):
+        saved = cache.get('decision', params=candidates)
+        if saved is not None:
+            return saved
         counts['decision_calls'] += 1
-        return models.decide(config['decision'], candidates)
+        result = models.decide(config['decision'], candidates)
+        cache.put('decision', result, params=candidates)
+        return result
 
     progress(1, '检查源文件')
-    with tempfile.TemporaryDirectory(dir=out) as work, open_book(source, on_image) as doc:
+    with closing(reader), tempfile.TemporaryDirectory(dir=out) as work, open_book(source, on_image) as doc:
         total = doc.page_count
         meta = doc.metadata or {}
         title = (meta.get('title') or '').strip()[:300] or Path(name).stem
@@ -218,59 +331,82 @@ def convert(source: Path, out: Path, name: str, config: dict, progress, *, layou
         detector = LayoutReader(layout_engine, warnings)
         index = MarginIndex()
         pending = []
-        for i, page in enumerate(doc, 1):
+        for i in range(1, total + 1):
+            page = doc[i-1]
             pct = 10 + int(44 * (i-1) / total)
             progress(pct, f'提取文字 {i} / {total}')
-            native = _native(page)
+            native, images, coverage = _inspect_page(page, i, cache)
             text = '\n'.join(x[0] for x in native)
             area = max(page.rect.get_area(), 1)
-            images = page.get_image_info()
             largest = max((fitz.Rect(img['bbox']).get_area()/area for img in images), default=0)
             sparse = len(re.sub(r'\s+', '', text)) < 16
             bad = text.count('\ufffd') > len(text) * 0.1
-            needs = not text or bad or (sparse and largest > 0.55)
+            initial = not text or bad or (sparse and largest > 0.55)
+            needs = initial or coverage['supplement'] or i in refresh
+            local_only = bool(reader.remote and not initial and i not in refresh)
+            added = []
             lines = native
             if needs:
-                if page.rotation:
-                    page.remove_rotation()
-                    native = _native(page)
-                    lines = native
-                    images = page.get_image_info()
-                progress(pct, f'{ocr.NAMES["rapidocr" if reader.disabled else reader.engine]} 识别页面 {i} / {total}')
-                pix = _render(page, 2000)
-                jpeg = pix.tobytes('jpeg', jpg_quality=91)
-                try:
-                    rows = reader.page(jpeg, pix.width, pix.height, i, warnings)
-                except models.ModelError as error:
-                    raise InputError(str(error)) from None
-                if reader.remote and reader.events[-1]['attempted']:
+                actual = 'rapidocr' if local_only or reader.disabled else reader.engine
+                progress(pct, f'{ocr.NAMES[actual]} 识别页面 {i} / {total}')
+                rows = _recognize(page, i, reader, cache, warnings, coverage, local_only=local_only)
+                if reader.remote and not local_only and reader.events[-1]['attempted']:
                     counts['vision_calls'] += 1
                     attempted.append(i)
                     if reader.events[-1]['engine'] == 'remote':
                         remote_pages.append(i)
+                if i in refresh and native and coverage['scan']:
+                    # Obtain usable replacements before touching any hidden text.
+                    # A failed inference or a tiny fragment must not erase a full page.
+                    from .pdf_text import strip_hidden_text
+
+                    received = sum(len(row['text'].strip()) for row in rows)
+                    if not received or (not bad and received < coverage['text_chars'] * .5):
+                        warnings.append(f'第 {i} 页重识别文字过少，已保留已有文字层，请人工核对。')
+                        coverage['refresh_skipped'] = True
+                    else:
+                        # MuPDF needs sole ownership to temporarily detach annotations
+                        # and reload a page during removal of the old text layer.
+                        del page
+                        replaced = strip_hidden_text(doc, [i])
+                        page = doc[i-1]
+                        if replaced['stripped']:
+                            native = lines = []
+                            coverage['replaced_hidden'] = True
+                        elif replaced['skipped']:
+                            coverage['refresh_note'] = replaced['skipped'][0]['reason']
                 if font is None:
                     font = fitz.Font('china-s')
                 added = _overlay(page, rows, [] if bad else native, font)
                 if added:
                     added_pages.append(i)
                     # OCR 已给出阅读顺序，同一行右侧文本框可能比左侧高出一两个像素。
-                    lines = added if bad or not native else sorted(native + added, key=lambda line: line[2].y0)
+                    lines = added if bad or not native else sorted(
+                        native + added, key=lambda line: (line[2] * page.rotation_matrix).y0)
                 elif not text or bad:
                     missed.append(i)
                     lines = []
-                if bad:
+                if bad and not coverage.get('replaced_hidden'):
                     warnings.append(f'第 {i} 页原有文字疑似乱码，PDF 中仍可能保留原乱码。')
-                del pix, jpeg
             # 有 OCR 层的扫描 PDF 仍需视觉版面分割。是否需要补字与是否有图互相独立。
-            scan = largest >= .72 or source.suffix.lower() == '.zip' or not native
+            scan = coverage['scan'] or largest >= .72 or source.suffix.lower() == '.zip' or not native
+            unresolved = bool(coverage['supplement'] and (not added or reader.events[-1].get('unresolved_lines')))
+            coverage.pop('uncovered_boxes', None)
+            coverage_pages.append(dict(coverage, page=i, scan=scan, added=len(added),
+                                       unresolved=unresolved, forced=i in refresh, garbled=bad))
             progress(pct, f'分析版面 {i} / {total}')
-            detections = detector.detect(page, _render)
+            detections = _detect(page, i, detector, cache)
             index.observe(page, lines, detections, images)
-            pending.append((lines, detections, scan, needs))
+            pending.append((lines, detections, scan, needs and (bool(added) or not native or bad)))
             if i % 25 == 0:
                 fitz.TOOLS.store_shrink(75)
 
+        # Release the specialist and its CPU reservation before formula recognition.
+        reader.close()
         progress(54, '核对全书页眉、页脚和印刷页码')
+        suspect = sum(item['unresolved'] for item in coverage_pages)
+        if suspect:
+            warnings.append(f'{suspect} 页补字后疑似仍有正文缺失，请在质量检查中核对。')
         for i, margins in enumerate(index.resolve(), 1):
             pct = 55 + int(27 * (i-1) / total)
             progress(pct, f'重建阅读顺序 {i} / {total}')
@@ -300,7 +436,7 @@ def convert(source: Path, out: Path, name: str, config: dict, progress, *, layou
                           'blocks': blocks, 'margins': margins})
             if i % 25 == 0:
                 fitz.TOOLS.store_shrink(75)
-        if remote_pages:
+        if any(e['engine'] == 'remote' for e in reader.events):
             warnings.append('识图模型生成的文字与坐标未逐字校对，引用前请对照原页。')
         if missed:
             warnings.append(f'{len(missed)} 页未识别到文字，已保留原图。请检查空白页或图版，页码见报告。')
@@ -335,7 +471,10 @@ def convert(source: Path, out: Path, name: str, config: dict, progress, *, layou
         progress(98, '回读验证成品')
         _verify_pdf(pdf, total, toc, added_pages)
         _verify_epub(out / 'book.epub', total, toc, formula_report['formula_summary']['mathml'])
+        if cache.invalid:
+            warnings.append(f'{cache.invalid} 份检查点损坏，已按原始输入重算。')
         return dict(pages=total, ocr_pages=len(added_pages), bookmarks=len(toc),
+                    checkpoints=cache.report(), coverage_pages=coverage_pages, refresh_pages=sorted(refresh),
                     warnings=warnings, outline_source=origin, **counts,
                     title=title, author=author, outline=toc, pages_without_text=missed,
                     epub_layout=layout, layout_engine=detector.engine, semantic_blocks=roles,

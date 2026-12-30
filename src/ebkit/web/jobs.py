@@ -7,16 +7,33 @@ import re
 import shutil
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
 from ebkit.infra.jsonio import atomic_write_text
+from .job_state import SUMMARY_KEYS, load_job, save_job
 
 ACTIVE = ('queued', 'running')
-SUMMARY = ('pages', 'ocr_pages', 'bookmarks', 'warnings', 'vision_calls', 'decision_calls',
-           'outline_source', 'text_pages', 'epub_layout', 'layout_engine', 'layout_model_pages', 'formula_summary',
-           'ocr_summary')
+
+
+def page_range(value, total):
+    if not isinstance(value, str) or len(value) > 16000:
+        raise ValueError('请填写有效的页码范围')
+    if not value.strip():
+        return []
+    pages = set()
+    for part in re.split('[,，]', value):
+        match = re.fullmatch(r'\s*([0-9]{1,4})(?:\s*[-–]\s*([0-9]{1,4}))?\s*', part)
+        if not match:
+            raise ValueError('页码格式有误，可填写 2, 5-8')
+        start = int(match[1])
+        end = int(match[2] or match[1])
+        if not 1 <= start <= end <= total:
+            raise ValueError(f'页码应从小到大，范围为 1 至 {total}')
+        pages.update(range(start, end + 1))
+    return sorted(pages)
 
 
 def _child(folder: Path, name: str, config: dict, pipe):
@@ -27,13 +44,15 @@ def _child(folder: Path, name: str, config: dict, pipe):
         pipe.send(('progress', percent, stage))
 
     try:
-        output = folder / 'output'
+        output = folder / 'converting'
         output.mkdir(mode=0o700)
         source = folder / ('input' + Path(name).suffix.lower())
         engine = config.pop('layout_engine', 'auto')
-        result = convert(source, output, name, config, progress, layout_engine=engine)
+        refresh = config.pop('refresh_pages', ())
+        result = convert(source, output, name, config, progress, layout_engine=engine,
+                         checkpoint_dir=folder / 'checkpoints', refresh_pages=refresh)
         atomic_write_text(output / 'report.json', json.dumps(result, ensure_ascii=False, indent=2))
-        pipe.send(('done', {k: result[k] for k in SUMMARY}))
+        pipe.send(('done', {k: result[k] for k in SUMMARY_KEYS}))
     except InputError as error:
         pipe.send(('failed', str(error)))
     except Exception as error:
@@ -55,16 +74,17 @@ class Jobs:
         for folder in self.root.iterdir():
             if folder.is_symlink() or not re.fullmatch('[a-f0-9]{32}', folder.name):
                 continue
-            path = folder / 'job.json'
-            if not path.is_file():
-                continue
-            job = json.loads(path.read_text('utf-8'))
-            if job['id'] != folder.name:
+            job = load_job(folder)
+            if not job:
                 continue
             self.entries[folder.name] = job
             if job['status'] in ACTIVE:
-                self._update(folder.name, status='failed', stage='处理已中断',
-                             error='上次服务意外停止，请确认模型设置后重试')
+                try:
+                    self._update(folder.name, status='failed', stage='处理已中断',
+                                 error='上次服务意外停止，可确认模型设置后从检查点继续')
+                except (OSError, ValueError):
+                    self.entries[folder.name] = {**job, 'status': 'failed', 'damaged': True,
+                                                 'error': '无法写入任务状态，请检查文件权限及剩余空间'}
 
     def close(self):
         self.closing.set()
@@ -84,33 +104,46 @@ class Jobs:
     def _update(self, ident, **changes):
         with self.lock:
             job = {**self.entries.get(ident, {}), **changes}
-            # 运行中的细粒度页进度仅在内存，进程重启后不会自行续费。
+            # 页面检查点由子进程独立提交。重启后等待用户确认再继续。
             if 'status' in changes:
-                atomic_write_text(self.root / ident / 'job.json', json.dumps(job, ensure_ascii=False))
+                save_job(self.root / ident, job)
             self.entries[ident] = job
             return job
 
-    def submit(self, ident, name, config, *, local_reflow=False):
+    def submit(self, ident, name, config, *, local_reflow=False, refresh_pages=None, incremental=False):
         with self.lock:
-            if ident in self.entries and self.get(ident)['status'] not in ('failed', 'cancelled'):
-                raise ValueError('只能重试失败或已取消的任务')
+            previous = self.entries.get(ident, {})
+            if previous:
+                if previous['status'] not in ('failed', 'cancelled'):
+                    raise ValueError('只能重试失败或已取消的任务')
+                if previous.get('damaged'):
+                    raise ValueError('该任务需要修复，请保留原文件并检查任务记录')
+                folder = self.root / ident
+                source = folder / ('input' + Path(name).suffix.lower())
+                if source.resolve() != source or not source.is_file():
+                    raise ValueError('任务缺少原始文件，请重新上传')
+                if (folder / 'proof').exists() or (folder / 'output' / 'report.json').exists():
+                    raise ValueError('检测到已有成品或校订，请检查任务状态以免覆盖')
+                refresh_pages = previous.get('refresh_pages', [])
+                incremental = previous.get('incremental', False)
             job = self._update(ident, id=ident, name=name, status='queued', stage='等待处理',
-                               local_reflow=local_reflow,
+                               local_reflow=local_reflow, incremental=incremental, refresh_pages=refresh_pages or [],
                                created_at=datetime.now(timezone.utc).isoformat(),
                                progress=0, report=None, error=None)
             event = self.events[ident] = threading.Event()
             if local_reflow:
                 policy = config.get('ocr', {})
                 config = {'layout_engine': config.get('layout_engine', 'auto')}
-                if policy.get('engine') in ('deepseek-ocr-2', 'glm-ocr'):
+                if policy.get('engine') in ('deepseek-ocr-2', 'glm-ocr', 'hybrid'):
                     config['ocr'] = {'engine': policy['engine'], 'fallback': policy.get('fallback', True)}
+                    if 'resident' in policy:
+                        config['ocr']['resident'] = policy['resident']
+            config = {**config, 'refresh_pages': refresh_pages or []}
             self.pool.submit(self._run, ident, name, config, event)
             return job
 
     def reflow(self, ident, config):
         """以既有成品作为只读输入，原任务和重排任务可独立保留或删除。"""
-        import uuid
-
         with self.lock:
             old = self.get(ident)
             if old['status'] != 'done':
@@ -126,8 +159,37 @@ class Jobs:
                 source.hardlink_to(pdf)
             except OSError:
                 shutil.copyfile(pdf, source)
-            name = Path(old['name']).stem.removesuffix(' · 重排') + ' · 重排.pdf'
+            name = Path(old['name']).stem.removesuffix(' · 重排')[:245] + ' · 重排.pdf'
             return self.submit(new_id, name, config, local_reflow=True)
+
+    def incremental(self, ident, config, pages):
+        """Start from the original, never from a proofread artifact or its mutable draft."""
+        from ebkit.conversion.checkpoints import copy_checkpoints
+
+        with self.lock:
+            old = self.get(ident)
+            if old['status'] != 'done':
+                raise ValueError('请先完成原任务')
+            refresh = page_range(pages, old['report']['pages'])
+            # Previously forced scans must be replayed on derived tasks even
+            # when the original PDF has a complete but incorrect hidden layer.
+            forced = sorted(set(refresh).union(old.get('refresh_pages', [])))
+            suffix = Path(old['name']).suffix.lower()
+            source = self.root / ident / ('input' + suffix)
+            if suffix not in ('.zip', '.pdf') or source.resolve() != source or not source.is_file():
+                raise ValueError('原始上传文件缺失，请重新上传')
+            new_id = uuid.uuid4().hex
+            folder = self.root / new_id
+            folder.mkdir(mode=0o700)
+            target = folder / source.name
+            try:
+                target.hardlink_to(source)
+            except OSError:
+                shutil.copyfile(source, target)
+            copy_checkpoints(source.parent / 'checkpoints', folder / 'checkpoints', set(refresh))
+            name = Path(old['name']).stem.removesuffix(' · 增量')[:245] + ' · 增量' + suffix
+            return self.submit(new_id, name, config, incremental=True, refresh_pages=forced,
+                               local_reflow=old.get('local_reflow', False))
 
     def cancel(self, ident):
         with self.lock:
@@ -154,18 +216,26 @@ class Jobs:
         with self.lock:
             if self.events.get(ident) is not event:
                 return
-            self._update(ident, status='running', stage='启动转换')
+            try:
+                self._update(ident, status='running', stage='启动转换')
+            except (OSError, ValueError):
+                self.events.pop(ident, None)
+                self.entries[ident] = {**self.entries[ident], 'status': 'failed', 'stage': '启动失败',
+                                       'error': '无法保存任务状态，请检查磁盘和权限'}
+                return
         folder = self.root / ident
         ctx = mp.get_context('spawn')
         rx, tx = ctx.Pipe(duplex=False)
         proc = ctx.Process(target=_child, args=(folder, name, config, tx), daemon=True)
         result = dict(status='failed', stage='处理失败', error='转换进程异常退出，请检查文件或内存')
         try:
-            output = folder / 'output'
+            output = folder / 'converting'
             if output.exists():
                 if output.resolve() != output or folder.parent != self.root:
                     raise ValueError('无效的输出目录')
                 shutil.rmtree(output)
+            if event.is_set():
+                return
             proc.start()
             tx.close()
             last = time.monotonic()
@@ -200,5 +270,21 @@ class Jobs:
             with self.lock:
                 if event.is_set():
                     result = dict(status='cancelled', stage='已取消')
+                elif result['status'] == 'done':
+                    # Publish only the fully verified set. A pre-checkpoint job may
+                    # still have partial artifacts in output/ from an old attempt.
+                    try:
+                        destination = folder / 'output'
+                        if destination.exists():
+                            if (destination.resolve() != destination or (destination / 'report.json').exists()
+                                    or (folder / 'proof').exists()):
+                                raise OSError('已有成品或校订')
+                            destination.rename(folder / ('interrupted-' + uuid.uuid4().hex))
+                        output.rename(destination)
+                    except OSError:
+                        result = dict(status='failed', stage='保存成品失败', error='请检查输出目录和可用空间，检查点已保留')
                 self.events.pop(ident, None)
-                self._update(ident, **result)
+                try:
+                    self._update(ident, **result)
+                except (OSError, ValueError):
+                    self.entries[ident] = {**self.entries[ident], **result, 'error': '无法写入任务状态，请检查磁盘和权限'}

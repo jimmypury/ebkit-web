@@ -93,7 +93,7 @@ select { appearance: none; padding-right: 34px; font-weight: 450; }
 .cancelled, .queued { background: #eff0ef; color: #5b6561; }
 .failed { background: #fff0ec; color: var(--red); }
 .meta { margin-top: 4px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-.actions { gap: 6px; flex-wrap: wrap; }
+.actions { gap: 6px; flex-wrap: wrap; max-width: 510px; justify-content: flex-end; }
 .actions a { color: var(--green); }
 .actions .proof-link { background: var(--mint); border-color: #add4c8; font-weight: 600; }
 .actions .plain:hover { color: var(--red); border-color: #f3d4cd; background: #fff6f4; }
@@ -120,8 +120,8 @@ fieldset { border: 1px solid var(--line); border-radius: 12px; background: #fbfc
 #layout-installed { color: var(--green); }
 #layout-install, #ocr-engines code { display: block; margin-top: 6px; padding: 6px 10px; border-radius: 6px; background: var(--mint); font-size: 13px; overflow-wrap: anywhere; user-select: all; white-space: pre-wrap; }
 #ocr-info.caution { color: var(--orange); }
-#fallback-option { display: flex; align-items: center; gap: 8px; font-weight: 450; cursor: pointer; }
-#fallback-option input { width: 16px; height: 16px; flex: none; }
+#fallback-option, #resident-option label { display: flex; align-items: center; gap: 8px; font-weight: 450; cursor: pointer; }
+#fallback-option input, #ocr-resident { width: 16px; height: 16px; flex: none; }
 #ocr .probe { margin-top: 14px; justify-content: flex-start; flex-wrap: wrap; }
 #test-note { margin-top: 0; }
 #ocr-install { border-top: 1px solid var(--line); border-radius: 0; padding: 12px 0 0; margin-top: 14px; background: transparent; color: var(--ink); }
@@ -155,13 +155,18 @@ input[type=checkbox] { margin: 0; accent-color: var(--green); }
 dialog .tools { justify-content: flex-end; }
 #settings-error { margin: 0 0 10px; max-height: 12vh; overflow: auto; }
 #confirm-delete { width: min(410px, 92%); padding: 26px; }
+#resume { width: min(490px, 94%); padding: clamp(18px, 4vw, 28px); }
+#resume-form { display: grid; gap: 15px; overflow-wrap: anywhere; }
+#resume-description, #resume-page-count { color: var(--muted); font-size: 14px; }
+#resume-policy { font-size: 14px; border-radius: 9px; padding: 12px; background: var(--mint); color: var(--green); }
+#resume-policy.remote { background: #fff7eb; color: var(--orange); }
 #delete-message { overflow-wrap: anywhere; color: var(--muted); margin: 12px 0 24px; }
 .danger { color: white; background: var(--red); border-color: transparent; }
 .btn.danger:hover { background: #86291e; color: white; }
 @media (max-width: 920px) {
   .choose-line { flex-direction: column; align-items: start; gap: 11px; margin-top: 20px; }
   #jobs li { grid-template-columns: 40px minmax(0, 1fr); }
-  .actions { grid-column: 2; }
+  .actions { grid-column: 2; justify-content: flex-start; max-width: none; }
 }
 @media (max-width: 720px) {
   .wrap { width: calc(100% - 36px); }

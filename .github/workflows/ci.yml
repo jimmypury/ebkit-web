@@ -1,0 +1,187 @@
+name: ci
+
+# 推送和合并请求都运行核心测试、Chromium 回归、wheel 校验与容器冒烟。
+# 只授予读取仓库权限；不收集或上传测试产物、书籍、日志和密钥。
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test (python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.10"
+            browser: false
+          - python-version: "3.12"
+            browser: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Clean install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[web,dev,config]'
+      - name: Install Playwright Chromium
+        if: matrix.browser
+        run: |
+          python -m pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Verify Chromium launches
+        if: matrix.browser
+        run: |
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+
+          with sync_playwright() as playwright:
+              browser = playwright.chromium.launch(args=['--disable-gpu'])
+              page = browser.new_page()
+              page.set_content('<title>ok</title>')
+              assert page.title() == 'ok'
+              browser.close()
+          PY
+      - name: Syntax check
+        run: python -m compileall -q src init.py entrypoints docker tests
+      - name: Chromium browser tests
+        if: matrix.browser
+        run: |
+          python - <<'PY'
+          import subprocess
+          import sys
+
+          files = [
+              'tests/e2e/test_auto_ocr.py',
+              'tests/e2e/test_ocr_browser.py',
+              'tests/e2e/test_proof_regions.py',
+          ]
+          result = subprocess.run(
+              [sys.executable, '-m', 'pytest', '-q', '-rs', *files],
+              capture_output=True, text=True,
+          )
+          sys.stdout.write(result.stdout)
+          sys.stderr.write(result.stderr)
+          if result.returncode:
+              sys.exit(result.returncode)
+          lowered = result.stdout.lower()
+          if 'skipped' in lowered or 'no tests ran' in lowered:
+              print('Chromium 回归被跳过或未执行，按失败处理', file=sys.stderr)
+              sys.exit(1)
+          PY
+      - name: Run tests
+        run: >
+          python -m pytest -q
+          --ignore=tests/e2e/test_auto_ocr.py
+          --ignore=tests/e2e/test_ocr_browser.py
+          --ignore=tests/e2e/test_proof_regions.py
+
+  package:
+    name: wheel package
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel --outdir dist
+      - name: Verify wheel static assets and entrypoints
+        run: |
+          set -euo pipefail
+          python -m venv /tmp/ebkit-wheel
+          WHEEL="$(pwd)/$(ls dist/ebkit-*.whl)"
+          /tmp/ebkit-wheel/bin/python -m pip install --upgrade pip
+          /tmp/ebkit-wheel/bin/python -m pip install "${WHEEL}[web,config]"
+          cd /tmp
+          /tmp/ebkit-wheel/bin/python - "$GITHUB_WORKSPACE" <<'PY'
+          import importlib.metadata
+          import pathlib
+          import subprocess
+          import sys
+          import tempfile
+          import tomllib
+
+          repo = pathlib.Path(sys.argv[1]).resolve()
+          distribution = importlib.metadata.distribution('ebkit')
+          install_root = pathlib.Path(distribution.locate_file('')).resolve()
+          assert '/tmp/ebkit-wheel' in str(install_root), install_root
+
+          from ebkit.web import server
+
+          installed_static = pathlib.Path(server.STATIC).resolve()
+          assert install_root in installed_static.parents, installed_static
+          source_static = repo / 'src' / 'ebkit' / 'web' / 'static'
+          expected = sorted(path.name for path in source_static.iterdir() if path.is_file())
+          actual = sorted(path.name for path in installed_static.iterdir() if path.is_file())
+          assert actual == expected, (actual, expected)
+          for name in expected:
+              assert (source_static / name).read_bytes() == (installed_static / name).read_bytes(), name
+
+          scripts = tomllib.loads((repo / 'pyproject.toml').read_text('utf-8'))['project']['scripts']
+          installed = {
+              item.name: item
+              for item in distribution.entry_points
+              if item.group == 'console_scripts'
+          }
+          assert set(installed) == set(scripts), (sorted(installed), sorted(scripts))
+          for name, target in scripts.items():
+              assert installed[name].value == target, (name, installed[name].value, target)
+              assert installed[name].load() is not None, name
+              assert (pathlib.Path('/tmp/ebkit-wheel/bin') / name).is_file(), name
+
+          from fastapi.testclient import TestClient
+          from ebkit.web.server import create_app
+
+          with tempfile.TemporaryDirectory() as tmp:
+              data = pathlib.Path(tmp) / 'data'
+              env = pathlib.Path(tmp) / 'missing.env'
+              with TestClient(create_app(data, env), base_url='http://localhost') as client:
+                  index = client.get('/')
+                  assert index.status_code == 200 and 'app.js' in index.text
+                  assert client.get('/static/app.js').status_code == 200
+                  assert client.get('/static/proof.html').status_code == 200
+
+          result = subprocess.run(
+              ['/tmp/ebkit-wheel/bin/ebkit-web', '--help'],
+              capture_output=True, text=True,
+          )
+          assert result.returncode == 0, result.stderr
+          print(f'wheel verified: {len(expected)} static files, {len(scripts)} entrypoints')
+          PY
+
+  container:
+    name: container smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e '.[web,dev,config]'
+      - name: Validate Compose configuration
+        run: docker compose -f compose.yaml config --quiet
+      - name: Build container image
+        run: docker build -t ebkit-web:ci .
+      - name: Run container smoke and persistence tests
+        env:
+          EBKIT_TEST_IMAGE: ebkit-web:ci
+        run: python -m pytest tests/integration/test_deployment.py -v

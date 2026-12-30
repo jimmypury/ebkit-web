@@ -7,8 +7,13 @@
   <title>书页校订 · ebkit</title>
   <link rel="stylesheet" href="/static/app.css">
   <link rel="stylesheet" href="/static/proof.css">
+  <link rel="stylesheet" href="/static/quality.css">
+  <link rel="stylesheet" href="/static/batch.css">
   <script defer src="/static/region-ocr.js"></script>
   <script defer src="/static/proof.js"></script>
+  <script defer src="/static/quality.js"></script>
+  <script defer src="/static/batch.js"></script>
+  <script defer src="/static/history.js"></script>
 </head>
 <body>
   <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -19,6 +24,7 @@
     <symbol id="book" viewBox="0 0 24 24"><path d="M6 21h13V3H6a2 2 0 0 0-2 2v14a2 2 0 0 1 2-2h13M10 3v8l2.5-2 2.5 2V3"/></symbol>
     <symbol id="out" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></symbol>
     <symbol id="undo-icon" viewBox="0 0 24 24"><path d="m9 4-6 6 6 6M3 10h12a6 6 0 0 1 0 12h-3"/></symbol>
+    <symbol id="redo-icon" viewBox="0 0 24 24"><path d="m15 4 6 6-6 6M21 10H9a6 6 0 0 0 0 12h3"/></symbol>
     <symbol id="reset-icon" viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8"/></symbol>
     <symbol id="plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
     <symbol id="minus" viewBox="0 0 24 24"><path d="M5 12h14"/></symbol>
@@ -46,12 +52,16 @@
     <div class="tools commands">
       <button class="btn plain" id="metadata" disabled><svg class="icon" aria-hidden="true"><use href="#book"/></svg>书目<span>与目录</span></button>
       <button class="btn plain" id="skip-ocr" hidden>跳过识别</button>
+      <button class="btn plain compact" id="history-open" disabled title="版本历史与恢复">历史</button>
+      <button class="btn plain compact" id="quality-open" disabled title="全书质量检查">质量</button>
+      <button class="btn plain compact" id="batch-open" disabled title="全书批量校订">批量</button>
       <button class="btn" id="save" title="保存校订 (Ctrl / ⌘ + S)" disabled>保存</button>
       <button class="btn primary" id="export" disabled><svg class="icon" aria-hidden="true"><use href="#out"/></svg>导出</button>
     </div>
     <label class="check review"><input id="reviewed" type="checkbox" disabled>本页已校订</label>
   </header>
   <div id="error" role="alert" hidden><span></span><button class="btn" id="retry">重试</button></div>
+  <div id="notice" role="status" hidden><span></span><div class="tools"><button class="btn" id="notice-action" hidden></button><button class="btn plain" id="notice-dismiss">丢弃</button></div></div>
   <nav id="views" aria-label="校订视图">
     <button class="btn plain" id="original" aria-pressed="false">原页</button>
     <button class="btn plain" id="editing" aria-pressed="true">校订</button>
@@ -99,6 +109,7 @@
       <div class="toolbar">
         <h2 id="edit-title">阅读顺序 <span class="status" id="block-count">0</span></h2>
         <button class="btn plain" id="undo" disabled><svg class="icon" aria-hidden="true"><use href="#undo-icon"/></svg>撤销</button>
+        <button class="btn plain" id="redo" disabled title="重做 (Ctrl / ⌘ + Shift + Z)"><svg class="icon" aria-hidden="true"><use href="#redo-icon"/></svg>重做</button>
         <button class="btn plain" id="reset"><svg class="icon" aria-hidden="true"><use href="#reset-icon"/></svg>恢复本页</button>
         <button class="btn" id="add"><svg class="icon" aria-hidden="true"><use href="#plus"/></svg>添加段落</button>
       </div>
@@ -114,8 +125,11 @@
     <div class="placeholder" id="loading" role="status"><span class="spinner"></span><strong>正在读取书页…</strong><span>首次打开可能需要几秒钟</span></div>
   </main>
   <footer>
-    <div class="tools"><span id="summary"></span><button id="next-pending" class="btn plain" disabled>下一待校页<svg class="icon" aria-hidden="true"><use href="#right"/></svg></button></div>
-    <span>排除与编辑仅影响 EPUB。PDF 保留原页，仅更新书签与书目。</span>
+    <div class="tools">
+      <span class="autosave tools" title="停止编辑后自动保存，不会抢焦点或打断输入"><label class="check"><input id="autosave" type="checkbox" checked>自动保存</label><input id="autosave-delay" type="number" min="1" max="60" step="1" value="5" inputmode="numeric" aria-label="自动保存空闲等待秒数">秒</span>
+      <span id="summary"></span><button id="next-pending" class="btn plain" disabled>下一待校页<svg class="icon" aria-hidden="true"><use href="#right"/></svg></button>
+    </div>
+    <span>导出时可选择重建扫描页的 PDF 文字层。</span>
   </footer>
   <dialog id="auto-ocr-dialog" aria-labelledby="auto-ocr-title">
     <form id="auto-ocr-form">
@@ -209,7 +223,13 @@
   <dialog id="export-dialog" aria-labelledby="export-title">
     <div class="bar dialog-head"><h2 id="export-title">导出校订版</h2><button class="btn square plain" data-close aria-label="关闭导出"><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button></div>
     <div class="dialog-content">
-      <p>EPUB 使用校订后的文字、阅读顺序和图表区域。PDF 保留原页与文字层，仅更新书签和书目信息。</p>
+      <p>EPUB 使用校订后的文字、阅读顺序和图表区域。PDF 默认保留原页与文字层，仅更新书签和书目信息；也可选择重建扫描页的隐藏文字层。</p>
+      <label class="bar export-mode">PDF 文字层<select id="pdf-mode" aria-describedby="pdf-mode-detail">
+        <option value="preserve">保留原 PDF 页面（默认）</option>
+        <option value="edited">重建有校订的扫描页</option>
+        <option value="all">重建全部适合的扫描页</option>
+      </select></label>
+      <p class="hint" id="pdf-mode-detail">保留原版面与原文字层。EPUB 始终使用校订后的正文。</p>
       <div class="export-status"><p id="export-message" role="status"></p><progress id="progress" max="100" hidden></progress></div>
       <div id="downloads"></div>
     </div>

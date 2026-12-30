@@ -1,0 +1,13 @@
+# 白名单构建上下文：默认排除全部文件，只允许运行镜像所需源码、构建元数据和容器入口。
+# 书库、任务、配置、密钥、模型权重、虚拟环境、测试和构建产物都不会发送给 Docker 构建器。
+*
+!pyproject.toml
+!README.md
+!init.py
+!src
+!src/**
+!docker
+!docker/**
+**/__pycache__
+**/*.pyc
+**/*.egg-info

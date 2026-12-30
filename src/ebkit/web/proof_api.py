@@ -14,7 +14,10 @@ from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 
 from ebkit.conversion.models import ModelError
+from .batch import mount_batch
+from .history import mount_history
 from .proof_store import ProofStore, check, string, validate_box
+from .quality import mount_quality
 
 
 def _worker(tx, output, action, arg):
@@ -182,12 +185,15 @@ def mount_proof(app, jobs, static, files, read_json, settings):
         return await run_in_threadpool(update, ident, await read_json(request), True)
 
     def run_export(ident, state, draft):
+        mode = draft['pdf_mode']
+        destination = state.export_dir(draft['revision'], mode)
+
         def show(pct, stage, status='running', error=None):
             with jobs.lock:
                 exports[ident] = dict(revision=draft['revision'], status=status,
-                                      stage=stage, progress=pct, error=error)
+                                      stage=stage, progress=pct, error=error, pdf_mode=mode)
                 if status == 'done':
-                    exports[ident]['has_formulas'] = (state.exports / str(draft['revision']) / 'formulas.zip').is_file()
+                    exports[ident]['has_formulas'] = (destination / 'formulas.zip').is_file()
 
         show(1, '准备导出')
         try:
@@ -196,7 +202,7 @@ def mount_proof(app, jobs, static, files, read_json, settings):
                 target = Path(work) / 'result'
                 target.mkdir(mode=0o700)
                 _process(state.output, 'export', (target, draft), progress=show, closing=jobs.closing)
-                target.rename(state.exports / str(draft['revision']))
+                target.rename(destination)
             show(100, '校订版已生成', 'done')
         except Exception as exc:
             message = str(exc) if isinstance(exc, RuntimeError) else '导出失败，请检查文件和可用空间'
@@ -209,41 +215,49 @@ def mount_proof(app, jobs, static, files, read_json, settings):
             state = store(ident)
             draft = state.current(body)
             rev = draft['revision']
+            mode = body.get('pdf_mode', 'preserve')
+            destination = state.export_dir(rev, mode)
+            draft['pdf_mode'] = mode
             current = exports.get(ident, {})
             if current.get('status') in ('queued', 'running'):
-                if current['revision'] != rev:
-                    raise HTTPException(409, '上一版仍在导出，请完成后再导出新稿')
+                if current['revision'] != rev or current['pdf_mode'] != mode:
+                    raise HTTPException(409, '上一版仍在导出，请完成后再导出其他版本或模式')
                 return current
-            if (state.exports / str(rev) / 'report.json').is_file():
-                return dict(revision=rev, status='done', progress=100, stage='校订版已生成', error=None,
-                            has_formulas=(state.exports / str(rev) / 'formulas.zip').is_file())
-            pending = dict(revision=rev, status='queued', progress=0, stage='等待导出', error=None)
+            if (destination / 'report.json').is_file():
+                return dict(revision=rev, pdf_mode=mode, status='done', progress=100, stage='校订版已生成', error=None,
+                            has_formulas=(destination / 'formulas.zip').is_file())
+            pending = dict(revision=rev, pdf_mode=mode, status='queued', progress=0, stage='等待导出', error=None)
             exports[ident] = pending
             jobs.pool.submit(run_export, ident, state, draft)
             return pending
 
     @app.get(root + '/export')
-    def export_status(ident: str):
+    def export_status(ident: str, pdf_mode: str = 'preserve'):
         with jobs.lock:
             state = store(ident)
-            if ident in exports:
+            if ident in exports and exports[ident]['pdf_mode'] == pdf_mode:
                 return exports[ident]
             rev = state.load()['revision']
-            if (state.exports / str(rev) / 'report.json').is_file():
-                return dict(revision=rev, status='done', progress=100, stage='校订版已生成', error=None,
-                            has_formulas=(state.exports / str(rev) / 'formulas.zip').is_file())
-            return dict(revision=rev, status='idle', progress=0, stage='尚未导出', error=None)
+            destination = state.export_dir(rev, pdf_mode)
+            if (destination / 'report.json').is_file():
+                return dict(revision=rev, pdf_mode=pdf_mode, status='done', progress=100, stage='校订版已生成', error=None,
+                            has_formulas=(destination / 'formulas.zip').is_file())
+            return dict(revision=rev, pdf_mode=pdf_mode, status='idle', progress=0, stage='尚未导出', error=None)
 
     @app.get(root + '/exports/{revision}/{kind}')
-    def download(ident: str, revision: int, kind: str):
+    def download(ident: str, revision: int, kind: str, pdf_mode: str = 'preserve'):
         state = store(ident)
         if kind not in files or revision < 0:
             raise HTTPException(404, '无此校订版')
         name, media_type = files[kind]
-        path = state.exports / str(revision) / name
+        edition = state.export_dir(revision, pdf_mode)
+        path = edition / name
         if path.resolve() != path or not path.is_file():
             raise HTTPException(404, '校订版尚未生成')
         title = Path(state.name).stem[:60]
-        return FileResponse(path, media_type=media_type, filename=f'{title}-校订-v{revision}{path.suffix}')
+        return FileResponse(path, media_type=media_type, filename=f'{title}-校订-v{edition.name}{path.suffix}')
 
+    mount_history(app, root, jobs, store, read_json)
+    mount_batch(app, root, jobs, store, read_json)
+    mount_quality(app, root, jobs, store, read_json)
     return busy

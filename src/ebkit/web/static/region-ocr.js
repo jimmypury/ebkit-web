@@ -3,7 +3,7 @@
 // Keep timers, responses and extracted candidates out of the saved book and undo history.
 function createRegionOcr({api, lookup, notify, accept}) {
   const storageKey = "ebkit.proof.local-ocr.v1";
-  const local = ["rapidocr", "glm-ocr", "deepseek-ocr-2"];
+  const local = ["rapidocr", "hybrid", "glm-ocr", "deepseek-ocr-2"];
   const $ = selector => document.querySelector(selector);
   const dialog = $("#auto-ocr-dialog"), button = $("#auto-ocr-settings");
   const enabled = $("#auto-ocr-enabled"), delay = $("#auto-ocr-delay"), engine = $("#auto-ocr-engine");
@@ -88,7 +88,8 @@ function createRegionOcr({api, lookup, notify, accept}) {
         notify(id, {phase: "reading", message: `正在用 ${entry?.name || selected} 识别…`});
         result = await api("extract", {mode: "ocr", box, engine: selected, revision: settings.revision,
           confirm_remote: false}, controller.signal);
-        name = choices.find(item => item.id === result.engine)?.name || entry?.name || "本机 OCR";
+        const actual = choices.find(item => item.id === result.engine)?.name || entry?.name || "本机 OCR";
+        name = selected === "hybrid" ? `智能混合（${actual}）` : actual;
       }
       if (valid(job)) accept(lookup(id), result, name);
     } catch (error) {
@@ -113,7 +114,7 @@ function createRegionOcr({api, lookup, notify, accept}) {
 
   function showDetails() {
     engine.disabled = delay.disabled = !enabled.checked;
-    details.textContent = enabled.checked ? "整书使用远程时，跟随工作台会改用 RapidOCR。不会自动上传选区。" :
+    details.textContent = enabled.checked ? "整书使用远程时，跟随工作台会改用 RapidOCR；智能混合只在本机按置信度升级。不会自动上传选区。" :
       "关闭后仅调整区域，不会重新识别。仍可手动按框取字。";
   }
   button.onclick = async () => {

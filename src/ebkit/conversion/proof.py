@@ -12,6 +12,7 @@ from ebkit.infra.jsonio import atomic_write_text
 from .layout import _crop, page_layout
 from .formula import FormulaBook, public_formula
 from .layout_model import LayoutReader
+from .pdf_text import raster_hash, rebuild_hidden_text, verify_hidden_text
 from .semantics import recover_semantics
 
 
@@ -130,9 +131,9 @@ def extract_region(output, n, coords, mode, config=None):
             scale = min(6, 2000 / max(clip.width, clip.height))
             pix = page.get_pixmap(clip=clip, matrix=fitz.Matrix(scale, scale), alpha=False,
                                   colorspace=fitz.csRGB, annots=False)
-            reader = Reader(config or {}, LocalReader())
-            image = pix.tobytes('png') if reader.engine == 'rapidocr' else pix.tobytes('jpeg', jpg_quality=94)
-            return reader.crop(image, pix.width, pix.height)
+            with Reader(config or {}, LocalReader()) as reader:
+                image = pix.tobytes('png') if reader.engine == 'rapidocr' else pix.tobytes('jpeg', jpg_quality=94)
+                return reader.crop(image, pix.width, pix.height)
         text = ''
         for line in lines:
             text = join_text(text, line)
@@ -188,12 +189,49 @@ def _restore(page, items, inline, temp):
     return {'text': '\n'.join(texts), 'blocks': blocks}
 
 
+def _page_features(page):
+    """回读校验用的链接、注释与表单控件摘要，忽略对象编号变化。"""
+    def norm(value):
+        if value is None:
+            return ''
+        if isinstance(value, str):
+            return value
+        if isinstance(value, (list, tuple, fitz.Point, fitz.Rect)):
+            return [round(float(item), 2) for item in value]
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return round(float(value), 2)
+        return str(value)
+
+    links = sorted(
+        ([norm(link.get(key)) for key in
+          ('kind', 'from', 'uri', 'page', 'to', 'file', 'nameddest', 'zoom')]
+         for link in page.get_links()),
+        key=repr)
+    annots = sorted(
+        ([norm(annot.type[0]), norm(annot.rect), norm(annot.info.get('content')),
+          norm(annot.info.get('name'))] for annot in page.annots()),
+        key=repr)
+    widgets = sorted(
+        ([norm(widget.field_name), norm(widget.field_value), norm(widget.rect)]
+         for widget in page.widgets()),
+        key=repr)
+    return {'links': links, 'annots': annots, 'widgets': widgets}
+
+
 def export_review(output: Path, target: Path, draft: dict, progress):
     from .epub import write_epub
+    from .ingest import InputError
     from .pipeline import _verify_epub, _verify_pdf
 
     report = json.loads((output / 'report.json').read_bytes())
+    mode = draft.get('pdf_mode', 'preserve')
+    if mode not in ('preserve', 'edited', 'all'):
+        raise ValueError('不支持的 PDF 导出模式')
     pages, warnings = [], []
+    rebuilt_pages, kept_pages, skipped, checks = [], [], [], {}
+    unsupported_chars = 0
     margin_counts = {'excluded': 0, 'restored': 0}
     formulas = FormulaBook()
     detector = None
@@ -202,7 +240,11 @@ def export_review(output: Path, target: Path, draft: dict, progress):
     with fitz.open(output / 'book.pdf') as book, tempfile.TemporaryDirectory(dir=target) as tmp:
         temp = Path(tmp)
         total = book.page_count
-        for n, page in enumerate(book, 1):
+        edited = set(map(int, draft['changes']))
+        candidates = (set(range(1, total + 1)) if mode == 'all'
+                      else edited if mode == 'edited' else set())
+        for n in range(1, total + 1):
+            page = book[n - 1]
             progress(int(85 * (n - 1) / total), f'整理校订内容 {n} / {total}')
             path = output / 'semantic' / f'{n}.json'
             if not path.is_file() and detector is None:
@@ -216,20 +258,65 @@ def export_review(output: Path, target: Path, draft: dict, progress):
             formulas.process(record['blocks'], n,
                              lambda: progress(int(85 * (n - 1) / total), f'回验公式 · 第 {n} 页'))
             pages.append(record)
+            if n in candidates:
+                features = _page_features(page)
+                info = rebuild_hidden_text(book, page, items, data['inline'],
+                                           page_no=n, report=report)
+                if info['status'] == 'rebuilt':
+                    rebuilt_pages.append(n)
+                    unsupported_chars += info.get('unsupported', 0)
+                    checks[n] = {'expected': info['expected'], 'hash': info['before_hash'],
+                                 'features': features}
+                else:
+                    skipped.append({'page': n, 'reason': info['reason']})
+            else:
+                kept_pages.append(n)
         progress(86, '写入校订书签')
         if book.get_toc() != toc:
             book.set_toc(toc)
         book.set_metadata({**(book.metadata or {}), 'title': title, 'author': author})
-        book.save(target / 'book.pdf', garbage=3, deflate=True)
+        verify_pdf = target / '.book.verify.pdf'
+        verify_pdf.unlink(missing_ok=True)
+        try:
+            book.save(verify_pdf, garbage=3, deflate=True)
+            progress(89, '回读验证 PDF 文字层')
+            _verify_pdf(verify_pdf, total, toc, [])
+            if checks:
+                with fitz.open(verify_pdf) as saved:
+                    for number, info in sorted(checks.items()):
+                        page = saved[number - 1]
+                        if raster_hash(page, annots=False) != info['hash']:
+                            raise InputError(f'第 {number} 页导出后的可见外观与转换结果不一致')
+                        if _page_features(page) != info['features']:
+                            raise InputError(f'第 {number} 页导出后的链接、注释或表单控件与原页不一致')
+                        verify_hidden_text(saved, page, info['expected'], page_no=number)
+            verify_pdf.replace(target / 'book.pdf')
+        except Exception:
+            verify_pdf.unlink(missing_ok=True)
+            raise
         progress(92, '生成校订版 EPUB')
         lang = 'zh' if any(re.search('[\u4e00-\u9fff]', p['text']) for p in pages[:50]) else 'und'
         write_epub(target / 'book.epub', title=title, author=author, pages=pages, toc=toc, language=lang)
         formula_report = formulas.finish(target, warnings)
         progress(98, '验证目录、页码和资源')
         _verify_epub(target / 'book.epub', total, toc, formula_report['formula_summary']['mathml'])
-        _verify_pdf(target / 'book.pdf', total, toc, [])
+    if skipped:
+        warnings.append(f'{len(skipped)} 页无法安全重建 PDF 隐藏文字层，已保持原样，原因见报告 pdf.skipped。')
+    if unsupported_chars:
+        warnings.append(f'PDF 隐藏文字层省略了 {unsupported_chars} 个内置字体不支持的字符，这些字符无法通过 PDF 搜索。')
+    if mode == 'preserve':
+        note = '校订版 EPUB 采用校订正文和区域。PDF 保留原版面和文字层，仅修改书目信息及目录。'
+    elif rebuilt_pages:
+        shown = '、'.join(map(str, rebuilt_pages[:20])) + (' 等' if len(rebuilt_pages) > 20 else '')
+        tail = '；其余页面保持原文字层，原因见 pdf.skipped。' if skipped else '。'
+        note = f'校订版 EPUB 采用校订正文和区域。PDF 保留原版面，已按校订内容重建第 {shown} 页的隐藏文字层{tail}'
+    else:
+        note = '校订版 EPUB 采用校订正文和区域。PDF 保留原版面和文字层（本次没有可安全重建的扫描页）。'
     summary = dict(revision=draft['revision'], title=title, author=author, pages=total, outline=toc,
                    edited_pages=sorted(map(int, draft['changes'])), reviewed_pages=draft['reviewed_pages'],
                    warnings=warnings, remote_calls=0, margins=margin_counts, **formula_report,
-                   note='校订版 EPUB 采用校订正文和区域。PDF 保留原版面和文字层，仅修改书目信息及目录。')
+                   pdf_mode=mode,
+                   pdf={'mode': mode, 'rebuilt_pages': rebuilt_pages, 'kept_pages': kept_pages,
+                        'skipped': skipped},
+                   note=note)
     atomic_write_text(target / 'report.json', json.dumps(summary, ensure_ascii=False, indent=2))

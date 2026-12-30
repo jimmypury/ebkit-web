@@ -3,7 +3,10 @@
 const $ = selector => document.querySelector(selector);
 const desk = $("#desk"), list = $("#blocks"), paper = $("#paper"), scan = $("#scan");
 const viewport = $("#viewport"), regions = $("#regions"), selection = $("#selection");
-const base = `/api/jobs/${encodeURIComponent(decodeURIComponent(location.pathname.split("/")[2]))}/proof`;
+const ident = decodeURIComponent(location.pathname.split("/")[2]);
+const base = `/api/jobs/${encodeURIComponent(ident)}/proof`;
+const autosaveKey = "ebkit.proof.autosave.v1";
+const pendingKey = `ebkit.proof.pending.v1:${ident}`;
 const kinds = { paragraph: "正文", heading: "标题", caption: "图注", code: "代码", list: "列表",
   footnote: "脚注", quote: "引文", figure: "插图", table: "表格", formula: "公式" };
 const isImage = block => ["figure", "table", "formula"].includes(block.kind);
@@ -19,7 +22,16 @@ const label = (i, b) => `${number(i)} ${marginNames[marginRole(b)] || kinds[b.ki
 const tone = b => b.excluded ? "omit-color" : isImage(b) ? "figure-color" : b.kind === "heading" ? "heading-color" : "body-color";
 let book, draft, baseline, current = 0, busy = false, conflict = false, zoom = 1;
 let drawing = false, drag, typing, retryAction, exporting = false, exportResult;
-const undoStack = [], bindings = new Map();
+let autosavePrefs = { enabled: true, delay: 5 }, autosaveTimer = null, autosavePromise = null;
+let autosaving = false, autosaveFailure = null, autosaveErrorShown = false, composing = false;
+let pendingTimer = null, qualityOpened = false, noticeAction = null, lastChanged = false;
+try {
+  const saved = JSON.parse(localStorage.getItem(autosaveKey));
+  if (typeof saved?.enabled === "boolean" && Number.isInteger(saved.delay) && saved.delay >= 1 && saved.delay <= 60) {
+    autosavePrefs = { enabled: saved.enabled, delay: saved.delay };
+  }
+} catch { /* Restricted storage only affects persistence. */ }
+const undoStack = [], redoStack = [], bindings = new Map();
 const boxForm = $("#box-form"), boxFields = [...boxForm.querySelectorAll("input")];
 const boxNotes = new WeakMap();
 const recognition = new Map();
@@ -88,13 +100,13 @@ function ask(title, reason, accept, discard = false) {
   return new Promise(resolve => modal.addEventListener("close", () => resolve(modal.returnValue), { once: true }));
 }
 
-async function api(path = "", method = "GET", data, cancelSignal) {
+async function api(path = "", method = "GET", data, cancelSignal, timeout) {
   let response;
   const settings = path === "/api/settings";
   const extracting = path.endsWith("/extract");
   try {
-    const timeout = AbortSignal.timeout(extracting ? 165000 : 60000);
-    const signal = cancelSignal && AbortSignal.any ? AbortSignal.any([timeout, cancelSignal]) : timeout;
+    const limit = AbortSignal.timeout(timeout || (extracting ? 165000 : 60000));
+    const signal = cancelSignal && AbortSignal.any ? AbortSignal.any([limit, cancelSignal]) : limit;
     response = await fetch(settings ? path : base + path, { method, mode: "same-origin", redirect: "error", cache: "no-store",
       headers: data ? { "X-Ebkit": "1", "Content-Type": "application/json" } : {},
       signal, body: JSON.stringify(data) });
@@ -132,13 +144,23 @@ function update() {
   $("#page").disabled = disabled || conflict;
   $("#next-pending").disabled = true;
   for (const id of ["metadata", "reviewed", "export"]) $("#" + id).disabled = disabled;
+  for (const id of ["history-open", "quality-open", "batch-open"]) $("#" + id).disabled = disabled || conflict;
   $("#save").disabled = disabled || conflict || !changed;
   $("#reset").disabled = conflict;
   $("#undo").disabled = $("#undo-box").disabled = !undoStack.length;
+  $("#redo").disabled = !redoStack.length;
   $("#state").classList.toggle("dirty", changed || conflict);
   $("#state").textContent = conflict ? "版本冲突" : busy && !$("#skip-ocr").hidden ? "正在等待识别…" : busy ? "处理中…" : !draft ? "未载入" :
-    changed ? "有未保存的修改" : `已保存 · 版本 ${book.revision}`;
-  if (!draft) return;
+    changed ? (autosaving ? "正在自动保存…" : autosavePrefs.enabled ? "有未保存的修改 · 自动保存已开启" : "有未保存的修改") :
+    `已保存 · 版本 ${book.revision}`;
+  if (!draft) { lastChanged = false; return; }
+  if (!changed && lastChanged) {
+    // Edits were undone back to the saved baseline; drop this page's old local backup.
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem(pendingKey)); } catch { saved = null; }
+    if (saved && saved.page === draft.page) clearPending();
+  }
+  lastChanged = changed;
   $("#reviewed").checked = draft.reviewed;
   const name = draft.title || book.name;
   $("#title").textContent = $("#title").title = name;
@@ -159,6 +181,168 @@ function update() {
   jump.title = pending === draft.page ? "其余书页均已校订" : `跳至待校订的第 ${pending} 页`;
   jump.disabled = disabled || conflict || pending === draft.page;
   jump.onclick = () => navigate(pending);
+  scheduleAutosave();
+  queuePending();
+}
+
+function notifyChanged() {
+  if (book && draft) {
+    window.dispatchEvent(new CustomEvent("proof:changed", { detail: { revision: book.revision, page: draft.page } }));
+  }
+}
+function saveAutosavePrefs() {
+  try { localStorage.setItem(autosaveKey, JSON.stringify(autosavePrefs)); } catch { /* session only */ }
+}
+function canAutosave() {
+  if (!autosavePrefs.enabled || !draft || !book || busy || conflict || autosaving || exporting) return false;
+  if (composing || drag || drawing || !boxForm.hidden) return false;
+  if (autoOcr.size || document.querySelector("dialog[open]")) return false;
+  if (!dirty()) return false;
+  if (autosaveFailure !== null && autosaveFailure === JSON.stringify(draft)) return false;
+  return true;
+}
+function scheduleAutosave() {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = null;
+  if (!canAutosave()) return;
+  autosaveTimer = setTimeout(() => { autosaveTimer = null; autosaveNow(); }, autosavePrefs.delay * 1000);
+}
+function pauseAutosave(message) {
+  autosaveFailure = JSON.stringify(draft);
+  autosaveErrorShown = true;
+  writePending();
+  showError(message);
+  update();
+}
+function autosaveNow() {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = null;
+  if (!canAutosave()) return;
+  // Keep focus and selection: only pull live textarea values into the draft, never blur or re-render.
+  for (const [input, target] of bindings) writeText(input, target);
+  const empty = draft.blocks.findIndex(b => !isImage(b) && !b.excluded && !b.text.trim());
+  if (empty !== -1) return pauseAutosave(`第 ${empty + 1} 块文字为空，请填写内容、排除或删除该块。`);
+  if (formulas(draft) !== formulas(JSON.parse(baseline))) {
+    return pauseAutosave("行内公式占位符被改动，请撤销或补回原来的 ⟦公式…⟧ 标记后再保存。");
+  }
+  if (draft.blocks.some(b => isImage(b) && formulaTokens(b.text).length)) {
+    return pauseAutosave("请把行内公式标记放回文字段落，图表说明无法保留行内公式。");
+  }
+  const snapshot = JSON.stringify(draft);
+  if (snapshot === baseline) { update(); return; }
+  const body = JSON.parse(snapshot);
+  const hadError = autosaveErrorShown;
+  writePending();
+  autosaving = true;
+  autosaveFailure = null;
+  autosaveErrorShown = false;
+  update();
+  autosavePromise = (async () => {
+    try {
+      const result = await api("", "PUT", {
+        revision: book.revision, page: body.page, blocks: body.blocks, reviewed: body.reviewed,
+        title: body.title, author: body.author, toc: body.toc, reason: "自动保存"
+      });
+      book = result;
+      baseline = snapshot;
+      if (JSON.stringify(draft) === snapshot) clearPending(); else writePending();
+      if (hadError && !conflict) showError();
+      notifyChanged();
+    } catch (error) {
+      autosaveFailure = snapshot;
+      autosaveErrorShown = true;
+      writePending();
+      const message = error.message.startsWith("连接服务失败")
+        ? "自动保存失败：连接服务失败或请求超时，修改已保留在本地。请重试或继续编辑。"
+        : `自动保存失败：${error.message} 修改已保留在本地。`;
+      showError(message, () => { autosaveFailure = null; autosaveErrorShown = false; autosaveNow(); });
+    } finally {
+      autosaving = false;
+      autosavePromise = null;
+      update();
+    }
+  })();
+  return autosavePromise;
+}
+function writePending() {
+  if (!draft || !book) return;
+  clearTimeout(pendingTimer);
+  try {
+    localStorage.setItem(pendingKey, JSON.stringify({ revision: book.revision, page: draft.page,
+      savedAt: new Date().toISOString(), draft }));
+  } catch { /* Restricted storage cannot keep an extra local copy. */ }
+}
+function clearPending() {
+  clearTimeout(pendingTimer);
+  try { localStorage.removeItem(pendingKey); } catch { /* ignore */ }
+}
+function queuePending() {
+  if (!draft || !book) return;
+  clearTimeout(pendingTimer);
+  if (!dirty()) return;
+  pendingTimer = setTimeout(writePending, 300);
+}
+function validPendingDraft(value) {
+  return !!value && typeof value === "object" && Number.isInteger(value.page) &&
+    Array.isArray(value.blocks) && typeof value.reviewed === "boolean" &&
+    typeof value.title === "string" && typeof value.author === "string" && Array.isArray(value.toc);
+}
+function notice(message, action) {
+  $("#notice").hidden = false;
+  $("#notice span").textContent = message;
+  noticeAction = action;
+  const button = $("#notice-action");
+  button.hidden = !action;
+  if (action) button.textContent = action.label;
+}
+function hideNotice() {
+  $("#notice").hidden = true;
+  noticeAction = null;
+}
+$("#notice-action").onclick = () => {
+  const action = noticeAction;
+  hideNotice();
+  action?.run();
+};
+$("#notice-dismiss").onclick = () => { clearPending(); hideNotice(); };
+function checkPending() {
+  if (!draft || !book) return;
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(pendingKey)); } catch { saved = null; }
+  if (!saved || !validPendingDraft(saved.draft) || !Number.isInteger(saved.revision)) {
+    clearPending();
+    hideNotice();
+    return;
+  }
+  if (saved.revision === book.revision && saved.page === draft.page &&
+      JSON.stringify(saved.draft) === JSON.stringify(draft)) {
+    clearPending();
+    hideNotice();
+    return;
+  }
+  const compatible = saved.revision === book.revision && saved.page === draft.page;
+  const where = Number.isInteger(saved.page) ? `第 ${saved.page} 页` : "当前页";
+  const when = typeof saved.savedAt === "string" ? new Date(saved.savedAt).toLocaleString() : "";
+  const message = compatible
+    ? `检测到上次未同步的本地修改（基于版本 ${saved.revision}，${where}${when ? "，" + when : ""}）。已优先载入服务端最近保存的版本。`
+    : `检测到上次未同步的本地修改（基于版本 ${saved.revision}，${where}），服务端已保存为版本 ${book.revision}，无法安全合并；已优先载入服务端最近保存的版本。`;
+  notice(message, compatible ? { label: "载入本地修改", run: restorePending } : null);
+}
+function restorePending() {
+  let saved = null;
+  try { saved = JSON.parse(localStorage.getItem(pendingKey)); } catch { saved = null; }
+  if (!saved || saved.revision !== book.revision || saved.page !== draft.page || !validPendingDraft(saved.draft)) return;
+  checkpoint();
+  const next = saved.draft;
+  draft.blocks = next.blocks;
+  draft.reviewed = !!next.reviewed;
+  draft.title = next.title;
+  draft.author = next.author;
+  draft.toc = next.toc;
+  current = clamp(current, 0, Math.max(0, draft.blocks.length - 1));
+  hideNotice();
+  render();
+  update();
 }
 
 function install(meta, page, preserveFeedback = false) {
@@ -176,12 +360,19 @@ function install(meta, page, preserveFeedback = false) {
   draft = { page: page.page, blocks: page.blocks, reviewed: !!page.reviewed,
     title: meta.title, author: meta.author, toc: structuredClone(meta.toc) };
   baseline = JSON.stringify(draft);
-  undoStack.length = 0;
+  // Same-page manual saves keep the local undo/redo branches, like autosave.
+  // Page loads, resets and history restores start a fresh editing branch.
+  if (!preserveFeedback) {
+    undoStack.length = 0;
+    redoStack.length = 0;
+    lastChanged = false;
+  }
   typing = null;
   $("#page").value = page.page;
   $("#page").max = book.total;
   $("#total").textContent = `/ ${book.total}`;
   render();
+  notifyChanged();
 }
 
 function loadImage() {
@@ -205,8 +396,14 @@ scan.onerror = () => {
 };
 $("#reload-image").onclick = loadImage;
 
-async function load(page) {
-  if (busy) return;
+function pageUrl(page) {
+  const params = new URLSearchParams(location.search);
+  params.set("page", page);
+  return `${location.pathname}?${params}`;
+}
+
+async function load(page, freshMeta = null) {
+  if (busy) return false;
   autoOcr.clear();
   busy = true;
   update();
@@ -215,7 +412,7 @@ async function load(page) {
   for (const item of document.querySelectorAll("#loading span")) item.hidden = false;
   $("#loading strong").textContent = `正在读取第 ${page} 页…`;
   try {
-    const meta = book || await api();
+    const meta = freshMeta || book || await api();
     page = clamp(page, 1, meta.total);
     const content = await api(`/pages/${page}`);
     if (meta.revision !== content.revision) {
@@ -229,12 +426,15 @@ async function load(page) {
     list.scrollTop = 0;
     loadImage();
     $("#loading").hidden = true;
-    history.replaceState(null, "", `${location.pathname}?page=${page}`);
+    history.replaceState(null, "", pageUrl(page));
+    checkPending();
+    return true;
   } catch (error) {
     $("#loading").hidden = !!draft;
     for (const item of document.querySelectorAll("#loading span")) item.hidden = true;
     $("#loading strong").textContent = "书页加载失败";
     showError(error.message, () => navigate(page));
+    return false;
   } finally {
     busy = false;
     update();
@@ -243,13 +443,21 @@ async function load(page) {
 
 async function navigate(page) {
   if (busy || conflict || $("#confirm").open) return;
+  if (autosaving) await autosavePromise?.catch(() => {});
+  if (busy || conflict || $("#confirm").open) return;
   if (draft) {
     $("#page").value = draft.page;
     if (page === draft.page) return;
+    if (!boxForm.hidden) {
+      if (!precisionValue()) { boxFields[0].focus(); return; }
+      finishPrecision(true);
+    }
     commit();
     if (dirty()) {
+      clearTimeout(autosaveTimer); autosaveTimer = null;
       const answer = await ask("保存修改后换页？", "未保存的书页、书目和目录修改会在换页时丢失。", "保存并换页", true);
-      if (answer !== "discard" && (answer !== "yes" || !await save())) return;
+      if (answer !== "discard" && (answer !== "yes" || !await save())) { scheduleAutosave(); return; }
+      if (answer === "discard") { clearPending(); autosaveFailure = null; }
     }
   }
   await load(page);
@@ -267,6 +475,7 @@ $("#page").onfocus = event => event.target.select();
 function checkpoint() {
   undoStack.push({ data: JSON.stringify(draft), index: current });
   if (undoStack.length > 60) undoStack.shift();
+  redoStack.length = 0;
   typing = null;
 }
 function writeText(input, target) {
@@ -309,6 +518,8 @@ function undo() {
   setDrawing(false);
   if (!conflict && !retryAction) showError();
   const last = undoStack.pop();
+  redoStack.push({ data: JSON.stringify(draft), index: current });
+  if (redoStack.length > 60) redoStack.shift();
   draft = JSON.parse(last.data);
   for (const id of recognition.keys()) if (!autoOcr.has(id)) recognition.delete(id);
   current = last.index;
@@ -317,7 +528,25 @@ function undo() {
   reveal(list.children[current]);
   if (fromRegion) (regions.offsetWidth ? regions : list).children[current]?.focus({preventScroll:true});
 }
+function redo() {
+  if (!redoStack.length || busy) return;
+  const fromRegion = document.activeElement.closest(".region, .block");
+  endDrag(true);
+  setDrawing(false);
+  if (!conflict && !retryAction) showError();
+  const next = redoStack.pop();
+  undoStack.push({ data: JSON.stringify(draft), index: current });
+  if (undoStack.length > 60) undoStack.shift();
+  draft = JSON.parse(next.data);
+  for (const id of recognition.keys()) if (!autoOcr.has(id)) recognition.delete(id);
+  current = next.index;
+  typing = null;
+  render();
+  reveal(list.children[current]);
+  if (fromRegion) (regions.offsetWidth ? regions : list).children[current]?.focus({preventScroll:true});
+}
 $("#undo").onclick = $("#undo-box").onclick = undo;
+$("#redo").onclick = redo;
 $("#reviewed").onchange = event => {
   checkpoint();
   draft.reviewed = event.target.checked;
@@ -340,6 +569,11 @@ function alignInlineFormulas() {
 }
 async function save(reset = false) {
   if (busy || conflict || !draft) return false;
+  if (autosaving) await autosavePromise?.catch(() => {});
+  if (busy || conflict || !draft) return false;
+  clearTimeout(autosaveTimer); autosaveTimer = null;
+  autosaveFailure = null;
+  autosaveErrorShown = false;
   if (!reset && !boxForm.hidden) {
     if (!precisionValue()) { boxFields[0].focus(); return false; }
     finishPrecision(true);
@@ -361,6 +595,8 @@ async function save(reset = false) {
   if (!reset && !dirty()) return true;
   const empty = draft.blocks.findIndex(b => !isImage(b) && !b.excluded && !b.text.trim());
   if (!reset && empty !== -1) {
+    autosaveFailure = JSON.stringify(draft);
+    autosaveErrorShown = true;
     showError(`第 ${empty + 1} 块文字为空，请填写内容、排除或删除该块。`);
     view("editing");
     activate(empty, "editor");
@@ -368,28 +604,38 @@ async function save(reset = false) {
     return false;
   }
   if (!reset && formulas(draft) !== formulas(JSON.parse(baseline))) {
+    autosaveFailure = JSON.stringify(draft);
+    autosaveErrorShown = true;
     showError("行内公式占位符被改动，请撤销或补回原来的 ⟦公式…⟧ 标记后再保存。");
     update();
     return false;
   }
   if (!reset && draft.blocks.some(b => isImage(b) && formulaTokens(b.text).length)) {
+    autosaveFailure = JSON.stringify(draft);
+    autosaveErrorShown = true;
     showError("请把行内公式标记放回文字段落，图表说明无法保留行内公式。");
     return false;
   }
   showError();
+  writePending();
   busy = true;
   update();
   try {
     const { revision } = book;
     const { title, author, toc, page, blocks, reviewed } = draft;
     const result = reset ? await api("/reset", "POST", { page: draft.page, revision }) :
-      await api("", "PUT", { revision, page, blocks, reviewed, title, author, toc });
+      await api("", "PUT", { revision, page, blocks, reviewed, title, author, toc, reason: "手动保存" });
     for (const [id, state] of recognition) if (state.phase === "done") recognition.delete(id);
     install(result, { page, blocks: result.blocks, reviewed: result.reviewed_pages.includes(page) }, !reset);
     // Reset only this page. Keep pending book-wide edits in the local draft.
     if (reset) Object.assign(draft, { title, author, toc });
+    if (dirty()) writePending(); else clearPending();
+    hideNotice();
     return true;
   } catch (error) {
+    autosaveFailure = JSON.stringify(draft);
+    autosaveErrorShown = true;
+    writePending();
     showError(error.message);
     return false;
   } finally {
@@ -929,11 +1175,13 @@ function extractText(b, readNow = false) {
   }
   function selectEngine() {
     const remote = engine.value === "remote";
+    const hybrid = engine.value === "hybrid";
     const unavailable = !engine.value || engine.selectedOptions[0].disabled;
-    ocr.textContent = remote ? "远程 OCR" : "本地 OCR";
+    ocr.textContent = remote ? "远程 OCR" : hybrid ? "混合识别" : "本地 OCR";
     info.className = remote || unavailable ? "hint caution" : "hint";
     info.textContent = remote ? `确认后仅发送选框内的图像到 ${settings.vision.api_url}，使用 ${settings.vision.model}，可能产生费用。`
       : unavailable ? "该引擎不可用。请在工作台的模型设置中查看安装说明，或改选其他引擎。"
+      : hybrid ? "本机混合识别：先用 RapidOCR 定位行框，低置信度或异常时升级到可用专用模型；不会上传选区。"
       : "读取文字层和本地 OCR 均在本机完成。";
     controls();
   }
@@ -1490,19 +1738,45 @@ $("#book-form").onsubmit = event => {
   update();
 };
 
+const modeNames = { preserve: "保留原页文字层", edited: "重建有校订的扫描页", all: "重建全部适合的扫描页" };
+const modeShort = { preserve: "保留原页", edited: "重建校订页", all: "重建全部扫描页" };
+const modeDetail = {
+  preserve: "保留原版面与原文字层。EPUB 始终使用校订后的正文。",
+  edited: "仅对已校订的扫描页清理旧隐藏字并写入新文字层；其余页面保持原样。",
+  all: "重建所有适合的扫描页隐藏文字层；不适合的原生页或混合页保持原样并记入报告。",
+};
+const pdfMode = $("#pdf-mode"), pdfModeDetail = $("#pdf-mode-detail");
+function modeOrder(mode) { return ["preserve", "edited", "all"].indexOf(mode); }
+function exportEntries() {
+  const entries = new Map();
+  for (const entry of book.exports || []) {
+    const mode = entry.pdf_mode || "preserve";
+    entries.set(`${entry.revision}:${mode}`, {
+      revision: entry.revision, mode,
+      has_formulas: mode === "preserve"
+        ? (book.formula_exports?.includes(entry.revision) || entry.has_formulas === true)
+        : entry.has_formulas === true,
+    });
+  }
+  if (exportResult?.status === "done") {
+    const mode = exportResult.pdf_mode || "preserve";
+    const key = `${exportResult.revision}:${mode}`;
+    const existing = entries.get(key);
+    entries.set(key, { revision: exportResult.revision, mode,
+      has_formulas: existing?.has_formulas === true || exportResult.has_formulas === true });
+  }
+  return [...entries.values()].sort((a, b) => b.revision - a.revision || modeOrder(a.mode) - modeOrder(b.mode));
+}
 function downloads() {
-  const revisions = new Set(book.exports.map(entry => entry.revision));
-  if (exportResult?.status === "done") revisions.add(exportResult.revision);
-  $("#downloads").replaceChildren(...[...revisions].sort((a, b) => b - a).map(rev => {
+  $("#downloads").replaceChildren(...exportEntries().map(({ revision: rev, mode, has_formulas }) => {
     const row = el("div", "download");
-    row.append(el("strong", "", `版本 ${rev}${rev === book.revision && !dirty() ? " · 当前" : ""}`));
+    const name = mode === "preserve" ? `版本 ${rev}` : `版本 ${rev} · ${modeShort[mode] || mode}`;
+    row.append(el("strong", "", `${name}${rev === book.revision && !dirty() ? " · 当前稿" : ""}`));
     const choices = [["epub", "EPUB"], ["pdf", "PDF"], ["report", "报告"]];
-    if (book.formula_exports?.includes(rev) || (exportResult?.revision === rev && exportResult.has_formulas)) {
-      choices.push(["formulas", "公式包"]);
-    }
+    if (has_formulas) choices.push(["formulas", "公式包"]);
     for (const [key, text] of choices) {
       const link = el("a", "", text);
-      link.href = `${base}/exports/${encodeURIComponent(rev)}/${key}`;
+      link.href = `${base}/exports/${encodeURIComponent(rev)}/${key}${mode === "preserve" ? "" : `?pdf_mode=${mode}`}`;
       link.download = "";
       row.append(link);
     }
@@ -1519,29 +1793,42 @@ function exportState(message, error = false) {
 }
 $("#export").onclick = () => {
   commit();
+  pdfModeDetail.textContent = modeDetail[pdfMode.value] || "";
   if (!exporting) exportState(conflict ? "版本冲突，请重新载入。" : dirty() ? "将先保存当前修改，再导出全书。" : `可导出全书 · 版本 ${book.revision}`);
   else downloads();
   exportDialog.showModal();
+};
+pdfMode.onchange = () => {
+  pdfModeDetail.textContent = modeDetail[pdfMode.value] || "";
+  if (!exporting) exportState(conflict ? "版本冲突，请重新载入。" : dirty() ? "将先保存当前修改，再导出全书。" :
+    `可导出全书 · 版本 ${book.revision} · ${modeNames[pdfMode.value] || pdfMode.value}`);
 };
 $("#start-export").onclick = async () => {
   if (exporting || conflict || busy) return;
   $("#start-export").disabled = true;
   if (dirty() && !await save()) { exportDialog.close(); return; }
+  const mode = pdfMode.value;
   exporting = true;
   $("#progress").value = 0;
   exportState("正在提交导出任务…");
   try {
-    let result = await api("/export", "POST", { revision: book.revision });
+    let result = await api("/export", "POST", { revision: book.revision, pdf_mode: mode });
     while (["queued", "running"].includes(result.status)) {
       $("#progress").value = result.progress || 0;
-      exportState(`版本 ${result.revision} · ${result.stage || "正在导出"} ${Math.round(result.progress || 0)}%`);
+      exportState(`版本 ${result.revision} · ${modeNames[mode] || mode} · ${result.stage || "正在导出"} ${Math.round(result.progress || 0)}%`);
       await new Promise(resolve => setTimeout(resolve, 1200));
-      result = await api("/export");
+      result = await api(`/export?pdf_mode=${encodeURIComponent(mode)}`);
     }
     if (result.status !== "done") throw new Error(result.error || "导出失败，请重试。");
-    exportResult = result;
+    exportResult = { ...result, pdf_mode: result.pdf_mode || mode };
+    try {
+      // Only merge the export index. Never take another tab's newer revision or
+      // book metadata while this editor still holds its own draft/version pair.
+      const latest = await api();
+      book = { ...book, exports: latest.exports || [], formula_exports: latest.formula_exports || [] };
+    } catch { /* Keep the local export result if refreshing metadata fails. */ }
     exporting = false;
-    exportState(`已完成 · 版本 ${result.revision}，请选择下载格式。`);
+    exportState(`已完成 · 版本 ${result.revision} · ${modeNames[mode] || mode}，请选择下载格式。`);
   } catch (error) {
     exporting = false;
     exportState(error.message, true);
@@ -1550,10 +1837,107 @@ $("#start-export").onclick = async () => {
 };
 
 window.addEventListener("beforeunload", event => {
-  if (!dirty() && !bookDialog.open && !formulaChanged()) return;
+  if (!dirty() && !autosaving && !bookDialog.open && !formulaChanged()) return;
   event.preventDefault();
   event.returnValue = "";
 });
+
+// Shared hooks for the quality, batch and history panels. They never read or write
+// proof.js internals directly; saving still goes through the same versioned endpoints.
+async function prepare() {
+  if (autosaving) await autosavePromise?.catch(() => {});
+  if (busy || conflict || !draft) return false;
+  clearTimeout(autosaveTimer); autosaveTimer = null;
+  autosaveFailure = null;
+  if (!boxForm.hidden) {
+    if (!precisionValue()) { boxFields[0].focus(); return false; }
+    finishPrecision(true);
+  }
+  commit();
+  if (!dirty()) return true;
+  const answer = await ask("保存修改后继续？", "当前有未保存的修改，需先保存后才能继续。", "保存并继续");
+  if (answer !== "yes") { scheduleAutosave(); return false; }
+  return await save();
+}
+async function go(page, blockId) {
+  if (!draft || !book || conflict) return;
+  page = clamp(Number(page) || draft.page, 1, book.total);
+  if (autosaving) await autosavePromise?.catch(() => {});
+  if (busy || conflict || !draft) return;
+  if (!boxForm.hidden) {
+    if (!precisionValue()) return;
+    finishPrecision(true);
+  }
+  commit();
+  if (page !== draft.page) {
+    if (dirty() && !await prepare()) return;
+    if (!await load(page)) return;
+  }
+  if (!blockId || !draft) return;
+  const index = draft.blocks.findIndex(b => b.id === blockId);
+  if (index < 0) return;
+  view("editing");
+  activate(index, "editor");
+  const card = list.children[index];
+  card?.scrollIntoView({ block: "center", inline: "nearest" });
+  card?.focus({ preventScroll: true });
+}
+async function refresh() {
+  if (busy) return false;
+  if (autosaving) await autosavePromise?.catch(() => {});
+  clearTimeout(autosaveTimer); autosaveTimer = null;
+  autosaveFailure = null;
+  const target = draft?.page || 1;
+  let meta;
+  try {
+    meta = await api();
+  } catch (error) {
+    showError(error.message);
+    return false;
+  }
+  conflict = false;
+  // load() publishes the fresh metadata only after the page content also loads and
+  // matches; a failed page read never pairs an old local draft with a newer revision.
+  const ok = await load(target, meta);
+  if (!ok) {
+    const message = $("#error span").textContent;
+    if (message) showError(message, () => refresh());
+  }
+  return ok;
+}
+const autosaveBox = $("#autosave"), autosaveDelay = $("#autosave-delay");
+function syncAutosaveControls() {
+  autosaveBox.checked = autosavePrefs.enabled;
+  autosaveDelay.value = autosavePrefs.delay;
+  autosaveDelay.disabled = !autosavePrefs.enabled;
+}
+autosaveBox.onchange = () => {
+  autosavePrefs.enabled = autosaveBox.checked;
+  autosaveDelay.disabled = !autosavePrefs.enabled;
+  saveAutosavePrefs();
+  update();
+};
+autosaveDelay.onchange = () => {
+  const seconds = autosaveDelay.valueAsNumber;
+  if (Number.isInteger(seconds) && seconds >= 1 && seconds <= 60) {
+    autosavePrefs.delay = seconds;
+    saveAutosavePrefs();
+    update();
+  } else autosaveDelay.value = autosavePrefs.delay;
+};
+syncAutosaveControls();
+document.addEventListener("compositionstart", () => {
+  composing = true;
+  clearTimeout(autosaveTimer);
+  autosaveTimer = null;
+}, true);
+document.addEventListener("compositionend", () => { composing = false; scheduleAutosave(); }, true);
+document.addEventListener("close", () => scheduleAutosave(), true);
+document.addEventListener("pointerup", () => scheduleAutosave(), true);
+document.addEventListener("keyup", () => scheduleAutosave(), true);
+setInterval(() => { if (!autosaveTimer && canAutosave()) scheduleAutosave(); }, 1000);
+window.proofTools = { api, prepare, info: () => book, page: () => draft?.page, go, refresh, error: showError };
+
 document.addEventListener("keydown", event => {
   if (event.isComposing || event.defaultPrevented) return;
   if (event.key === "Delete" && !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey) {
@@ -1577,6 +1961,24 @@ document.addEventListener("keydown", event => {
     event.preventDefault();
     undo();
   }
+  if ((event.key.toLowerCase() === "z" && event.shiftKey || event.key.toLowerCase() === "y") &&
+      !event.target.matches("textarea, input") && !document.querySelector("dialog[open]")) {
+    event.preventDefault();
+    redo();
+  }
 });
 const initial = Number(new URLSearchParams(location.search).get("page"));
-load(Number.isInteger(initial) && initial > 0 ? initial : 1);
+function openQualityFromUrl() {
+  if (qualityOpened || new URLSearchParams(location.search).get("quality") !== "1") return;
+  const button = $("#quality-open");
+  if (button && !button.disabled) {
+    qualityOpened = true;
+    button.click();
+  }
+}
+load(Number.isInteger(initial) && initial > 0 ? initial : 1).then(ok => {
+  if (!ok) return;
+  // Deferred quality.js may still be binding its click handler when a cached page loads.
+  if (document.readyState === "complete") openQualityFromUrl();
+  else window.addEventListener("load", openQualityFromUrl, { once: true });
+});
