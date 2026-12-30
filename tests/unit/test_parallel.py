@@ -114,7 +114,10 @@ def test_unpicklable_result_is_reported_as_exception_not_crash_or_timeout():
     outcome = outcomes[0]
     assert not outcome.ok
     assert outcome.error_kind == "exception"
-    assert "pickle" in outcome.error.lower()
+    assert outcome.value is None
+    # CPython versions use both "Can't pickle" and "Can't get local object".
+    # Verify the offending return value rather than the interpreter's wording.
+    assert "_unpicklable.<locals>.<lambda>" in outcome.error
 
 
 def test_large_results_do_not_block_or_deadlock():

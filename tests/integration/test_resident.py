@@ -588,7 +588,9 @@ def test_idle_release_and_next_call_restarts(tmp_path, monkeypatch):
     assert local(b'image') == 'RESIDENT 782'
     first = start_pids(server)[-1]
     assert _wait_dead(first, 5)
-    lock = ocr_model._acquire_cpu(cli, wait=0)
+    # The process can already be a zombie while the idle timer is finishing
+    # server.stop(). The timer releases the CPU reservation immediately after it.
+    lock = ocr_model._acquire_cpu(cli, wait=1.0)
     lock.release()
     assert local(b'image') == 'RESIDENT 782'
     assert local.last_path == 'resident'
