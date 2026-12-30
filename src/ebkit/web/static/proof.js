@@ -21,6 +21,8 @@ function marginRole(b) {
 const label = (i, b) => `${number(i)} ${marginNames[marginRole(b)] || kinds[b.kind]}`;
 const tone = b => b.excluded ? "omit-color" : isImage(b) ? "figure-color" : b.kind === "heading" ? "heading-color" : "body-color";
 let book, draft, baseline, current = 0, busy = false, conflict = false, zoom = 1;
+// Page evidence stays outside editable snapshots, autosave and browser backups.
+let pageLines = [];
 let drawing = false, drag, typing, retryAction, exporting = false, exportResult;
 let autosavePrefs = { enabled: true, delay: 5 }, autosaveTimer = null, autosavePromise = null;
 let autosaving = false, autosaveFailure = null, autosaveErrorShown = false, composing = false;
@@ -144,14 +146,16 @@ function update() {
   $("#page").disabled = disabled || conflict;
   $("#next-pending").disabled = true;
   for (const id of ["metadata", "reviewed", "export"]) $("#" + id).disabled = disabled;
-  for (const id of ["history-open", "quality-open", "batch-open"]) $("#" + id).disabled = disabled || conflict;
+  for (const id of ["history-open", "quality-open", "batch-open", "line-review-open", "preprocess-open"]) {
+    $("#" + id).disabled = disabled || conflict;
+  }
   $("#save").disabled = disabled || conflict || !changed;
   $("#reset").disabled = conflict;
   $("#undo").disabled = $("#undo-box").disabled = !undoStack.length;
   $("#redo").disabled = !redoStack.length;
   $("#state").classList.toggle("dirty", changed || conflict);
   $("#state").textContent = conflict ? "版本冲突" : busy && !$("#skip-ocr").hidden ? "正在等待识别…" : busy ? "处理中…" : !draft ? "未载入" :
-    changed ? (autosaving ? "正在自动保存…" : autosavePrefs.enabled ? "有未保存的修改 · 自动保存已开启" : "有未保存的修改") :
+    changed ? (autosaving ? "正在自动保存…" : "有未保存的修改") :
     `已保存 · 版本 ${book.revision}`;
   if (!draft) { lastChanged = false; return; }
   if (!changed && lastChanged) {
@@ -241,6 +245,7 @@ function autosaveNow() {
     try {
       const result = await api("", "PUT", {
         revision: book.revision, page: body.page, blocks: body.blocks, reviewed: body.reviewed,
+        line_reviews: body.line_reviews,
         title: body.title, author: body.author, toc: body.toc, reason: "自动保存"
       });
       book = result;
@@ -335,6 +340,7 @@ function restorePending() {
   checkpoint();
   const next = saved.draft;
   draft.blocks = next.blocks;
+  draft.line_reviews = next.line_reviews || {};
   draft.reviewed = !!next.reviewed;
   draft.title = next.title;
   draft.author = next.author;
@@ -357,7 +363,9 @@ function install(meta, page, preserveFeedback = false) {
       item.formula = { latex, mode, score, status, reason };
     }
   }
+  if (page.lines) pageLines = page.lines;
   draft = { page: page.page, blocks: page.blocks, reviewed: !!page.reviewed,
+    line_reviews: page.line_reviews || {},
     title: meta.title, author: meta.author, toc: structuredClone(meta.toc) };
   baseline = JSON.stringify(draft);
   // Same-page manual saves keep the local undo/redo branches, like autosave.
@@ -624,9 +632,11 @@ async function save(reset = false) {
     const { revision } = book;
     const { title, author, toc, page, blocks, reviewed } = draft;
     const result = reset ? await api("/reset", "POST", { page: draft.page, revision }) :
-      await api("", "PUT", { revision, page, blocks, reviewed, title, author, toc, reason: "手动保存" });
+      await api("", "PUT", { revision, page, blocks, reviewed, line_reviews: draft.line_reviews,
+        title, author, toc, reason: "手动保存" });
     for (const [id, state] of recognition) if (state.phase === "done") recognition.delete(id);
-    install(result, { page, blocks: result.blocks, reviewed: result.reviewed_pages.includes(page) }, !reset);
+    install(result, { page, blocks: result.blocks, line_reviews: result.line_reviews,
+      reviewed: result.reviewed_pages.includes(page) }, !reset);
     // Reset only this page. Keep pending book-wide edits in the local draft.
     if (reset) Object.assign(draft, { title, author, toc });
     if (dirty()) writePending(); else clearPending();
@@ -779,7 +789,7 @@ function acceptRecognition(b, result, engine) {
   const note = result.warning ? ` ${result.warning}` : "";
   if (text === b.text) {
     recognitionState(b.id, {phase:"done", message:`${engine} 已识别，文字未变化。${note}`});
-  } else if (isImage(b) || b.text_edited || /⟦(?:公式|上标|下标)/.test(b.text) || input === document.activeElement) {
+  } else if (result.needs_review || isImage(b) || b.text_edited || /⟦(?:公式|上标|下标)/.test(b.text) || input === document.activeElement) {
     recognitionState(b.id, {phase:"review", message:`${engine} 返回了新文字，原内容已保留。${note}`, candidate:text});
   } else {
     checkpoint();
@@ -895,31 +905,48 @@ function makeBlock(b, i) {
   }), () => removeBlock(b)));
   top.querySelector(".remove").title = "删除选区 (Delete)";
   card.append(top);
+  if (b.kind === "table") {
+    const info = el("div", "tools table-info");
+    const openTable = button("编辑表格", () => window.ebkitTableEditor.open(b.id));
+    openTable.classList.add("table-open");
+    openTable.setAttribute("aria-haspopup", "dialog");
+    info.append(openTable);
+    card.append(info);
+  }
   if (hasTable(b)) {
-    const info = el("div", "bar table-info");
-    info.append(el("span", "hint", "结构表格 · 可直接编辑单元格"), button("改用区域图", () => change(() => {
+    const info = card.querySelector(".table-info");
+    info.append(button("改用区域图", () => change(() => {
       b.rows = [];
+      delete b.grid;
+      delete b.continue_table;
     })));
+    if (draft.page > 1 && (b.continue_table || !draft.blocks.slice(0, i).some(x => !x.excluded))) {
+      const join = check("EPUB 接续上页表格", b.continue_table, value => change(() => {
+        if (value) b.continue_table = true;
+        else delete b.continue_table;
+      }));
+      join.title = "上页末项须为列数相同的结构表格。保留全部行与原页定位，未能拼接时见导出报告。";
+      info.append(join);
+    }
     const scroll = el("div", "table-scroll"), table = el("table");
     b.rows.forEach((row, r) => {
       const tr = table.insertRow();
       row.forEach((cell, c) => {
-        const td = tr.insertCell();
+        const td = document.createElement(r < (b.grid?.header_rows || 0) ? "th" : "td");
+        tr.append(td);
         td.rowSpan = cell.rowspan;
         td.colSpan = cell.colspan;
         td.append(field(cell, `表格第 ${r + 1} 行第 ${c + 1} 格`));
       });
     });
     scroll.append(table);
-    card.append(info, scroll);
-  } else if (b.kind === "table") {
-    card.append(el("p", "hint", "区域图 · EPUB 将使用原页选框内的表格图像。"));
+    card.append(scroll);
   }
   if (b.kind === "formula") card.append(formulaControls(b));
-  if (isImage(b)) card.append(el("p", "hint", "说明 / 替代文本"));
-  if (/⟦[上下]标\d+·/.test(b.text)) card.append(el("p", "hint", "要保留上下标格式，请完整保留 ⟦上标N·内容⟧ 或 ⟦下标N·内容⟧ 标记。"));
+  if (isImage(b)) card.append(el("p", "hint", "替代文本"));
   const input = field(b, `${label(i, b)}${isImage(b) ? "替代文本" : "内容"}`, isImage(b) ? "image-text" : b.kind);
-  input.placeholder = isImage(b) ? "简述图表或公式的内容…" : "输入文字…";
+  input.placeholder = isImage(b) ? "选填" : "输入文字…";
+  if (/⟦(?:[上下]标|公式)/.test(b.text)) input.title = "请保留完整的公式和上下标标记";
   card.append(input);
   inlineControls(card, b);
   renderRecognition(card, b);
@@ -988,7 +1015,6 @@ function inlineControls(card, b) {
   card.querySelector(".inline-formulas")?.remove();
   if (!formulaTokens(b.text).length) return;
   const group = el("div", "inline-formulas");
-  group.append(el("p", "hint", "请保留行内公式标记，勿拆开或删除。"));
   for (const item of b.inline_formulas || []) {
     if (b.text.includes(item.token)) group.append(formulaControls(item, true));
   }
@@ -1165,7 +1191,7 @@ function extractText(b, readNow = false) {
   apply.disabled = true;
   apply.textContent = guarded ? "在下方插入正文" : isImage(b) ? "替换为正文" : "替换本块文字";
   msg.className = "";
-  msg.textContent = "请选择提取方式。确认前不会改变原内容。";
+  msg.textContent = "";
   const name = id => settings?.ocr?.engines.find(item => item.id === id)?.name || id;
   function controls() {
     layer.disabled = input.disabled = reload.disabled = reading;
@@ -1181,8 +1207,7 @@ function extractText(b, readNow = false) {
     info.className = remote || unavailable ? "hint caution" : "hint";
     info.textContent = remote ? `确认后仅发送选框内的图像到 ${settings.vision.api_url}，使用 ${settings.vision.model}，可能产生费用。`
       : unavailable ? "该引擎不可用。请在工作台的模型设置中查看安装说明，或改选其他引擎。"
-      : hybrid ? "本机混合识别：先用 RapidOCR 定位行框，低置信度或异常时升级到可用专用模型；不会上传选区。"
-      : "读取文字层和本地 OCR 均在本机完成。";
+      : hybrid ? "本机混合识别，不上传选区。" : "";
     controls();
   }
   async function loadEngines() {
@@ -1249,7 +1274,7 @@ function extractText(b, readNow = false) {
       const found = !!res.text?.trim();
       if (found) input.value = res.text;
       msg.className = res.warning || !found ? "caution" : "";
-      const hint = found ? "请核对识别结果，可修改后再应用。"
+      const hint = found ? ""
         : `未提取到文字。${input.value ? "已保留原预览。" : "请换一种方式或调整选框。"}`;
       msg.textContent = [actual, res.warning, hint].filter(Boolean).join(" · ");
     } catch (error) {
@@ -1279,7 +1304,7 @@ function extractText(b, readNow = false) {
     extractDialog.close();
     if (guarded) insert({...createBlock("paragraph", [...b.box]), text, text_edited:true});
     else change(() => {
-      if (isImage(b)) { b.kind = "paragraph"; delete b.rows; }
+      if (isImage(b)) { b.kind = "paragraph"; delete b.rows; delete b.grid; }
       boxNotes.delete(b);
       b.text = text;
       b.text_edited = true;
@@ -1502,12 +1527,11 @@ function boxTools() {
   read.onclick = () => extractText(b, true);
   if (active) hint.textContent = drawing === "replace" ? "在原页拖出新范围，保留本块内容与顺序。" :
     `在原页拖出矩形${b ? `，插到第 ${current+1} 块后` : ""}。`;
-  else if (!boxForm.hidden) hint.textContent = "修改四边坐标预览选框，按 Enter 应用或 Esc 取消。";
-  else if (regions.hidden) hint.textContent = "打开识别框即可移动和缩放。";
-  else if (!b) hint.textContent = "选择类型，点“新建区域”后在原页画框。";
+  else if (!boxForm.hidden) hint.textContent = "Enter 应用 · Esc 取消";
+  else if (regions.hidden) hint.textContent = "识别框已隐藏";
+  else if (!b) hint.textContent = "点击“新建区域”画框";
   else if (recognition.has(b.id)) hint.textContent = recognition.get(b.id).message;
-  else if (hasTable(b)) hint.textContent = "结构表格按单元格导出。要按框裁图，请选“改用区域图”。";
-  else hint.textContent = boxNotes.get(b) || "拖动框内移动，拖动边角缩放，按 Delete 删除。";
+  else hint.textContent = boxNotes.get(b) || "";
 }
 function setDrawing(mode) {
   endDrag(true);
@@ -1741,9 +1765,9 @@ $("#book-form").onsubmit = event => {
 const modeNames = { preserve: "保留原页文字层", edited: "重建有校订的扫描页", all: "重建全部适合的扫描页" };
 const modeShort = { preserve: "保留原页", edited: "重建校订页", all: "重建全部扫描页" };
 const modeDetail = {
-  preserve: "保留原版面与原文字层。EPUB 始终使用校订后的正文。",
-  edited: "仅对已校订的扫描页清理旧隐藏字并写入新文字层；其余页面保持原样。",
-  all: "重建所有适合的扫描页隐藏文字层；不适合的原生页或混合页保持原样并记入报告。",
+  preserve: "PDF 仅更新书签和书目信息，正文修改不写入文字层。",
+  edited: "仅更新改过文字或选框的扫描页，跳过的页面见报告。",
+  all: "跳过原生文字页和不适用的混合页，详情见报告。",
 };
 const pdfMode = $("#pdf-mode"), pdfModeDetail = $("#pdf-mode-detail");
 function modeOrder(mode) { return ["preserve", "edited", "all"].indexOf(mode); }
@@ -1791,18 +1815,17 @@ function exportState(message, error = false) {
   $("#progress").hidden = !exporting;
   downloads();
 }
+function updateExportMode() {
+  pdfModeDetail.textContent = modeDetail[pdfMode.value] || "";
+  if (!exporting) exportState(conflict ? "版本冲突，请重新载入。" : dirty() ? "将先保存当前修改。" : `当前版本 ${book.revision}`);
+}
 $("#export").onclick = () => {
   commit();
-  pdfModeDetail.textContent = modeDetail[pdfMode.value] || "";
-  if (!exporting) exportState(conflict ? "版本冲突，请重新载入。" : dirty() ? "将先保存当前修改，再导出全书。" : `可导出全书 · 版本 ${book.revision}`);
-  else downloads();
+  updateExportMode();
+  if (exporting) downloads();
   exportDialog.showModal();
 };
-pdfMode.onchange = () => {
-  pdfModeDetail.textContent = modeDetail[pdfMode.value] || "";
-  if (!exporting) exportState(conflict ? "版本冲突，请重新载入。" : dirty() ? "将先保存当前修改，再导出全书。" :
-    `可导出全书 · 版本 ${book.revision} · ${modeNames[pdfMode.value] || pdfMode.value}`);
-};
+pdfMode.onchange = updateExportMode;
 $("#start-export").onclick = async () => {
   if (exporting || conflict || busy) return;
   $("#start-export").disabled = true;
@@ -1828,7 +1851,7 @@ $("#start-export").onclick = async () => {
       book = { ...book, exports: latest.exports || [], formula_exports: latest.formula_exports || [] };
     } catch { /* Keep the local export result if refreshing metadata fails. */ }
     exporting = false;
-    exportState(`已完成 · 版本 ${result.revision} · ${modeNames[mode] || mode}，请选择下载格式。`);
+    exportState(`已导出版本 ${result.revision} · ${modeNames[mode] || mode}`);
   } catch (error) {
     exporting = false;
     exportState(error.message, true);
@@ -1936,7 +1959,38 @@ document.addEventListener("close", () => scheduleAutosave(), true);
 document.addEventListener("pointerup", () => scheduleAutosave(), true);
 document.addEventListener("keyup", () => scheduleAutosave(), true);
 setInterval(() => { if (!autosaveTimer && canAutosave()) scheduleAutosave(); }, 1000);
-window.proofTools = { api, prepare, info: () => book, page: () => draft?.page, go, refresh, error: showError };
+// Editors work on copies. A delayed preview may never replace a newer block.
+function pageSnapshot() {
+  return draft && structuredClone({page: draft.page, blocks: draft.blocks, lines: pageLines,
+    line_reviews: draft.line_reviews, current: draft.blocks[current]?.id});
+}
+function editPage({page, blockId, expected, patch, lineId, status, insertText}) {
+  if (busy || conflict || !draft || draft.page !== page) throw new Error("书页已更新，请重新打开编辑器。");
+  commit();
+  const block = lookupBlock(blockId);
+  if (lineId && !pageLines.some(line => line.id === lineId)) throw new Error("该识别行已失效。");
+  if (patch && (!block || !expected || JSON.stringify(block) !== JSON.stringify(expected))) {
+    throw new Error("区域内容已变化，请重新核对后应用。");
+  }
+  const evidence = pageLines.find(line => line.id === lineId);
+  if (insertText && !evidence) throw new Error("找不到原始选区。");
+  if (block) clearRecognition(block);
+  change(() => {
+    if (block) current = draft.blocks.indexOf(block);
+    if (patch) Object.assign(block, structuredClone(patch));
+    if (insertText) {
+      const box = [...evidence.box];
+      const index = draft.blocks.findIndex(b => b.box[1] > box[1]);
+      current = index === -1 ? draft.blocks.length : index;
+      draft.blocks.splice(current, 0, {...createBlock("paragraph", box), text: insertText, text_edited: true});
+    }
+    if (patch || insertText) draft.reviewed = false;
+    if (lineId && status) draft.line_reviews[lineId] = status;
+    else if (lineId) delete draft.line_reviews[lineId];
+  });
+}
+window.proofTools = { api, prepare, info: () => book, page: () => draft?.page, go, refresh, error: showError,
+  snapshot: pageSnapshot, edit: editPage, save: () => save() };
 
 document.addEventListener("keydown", event => {
   if (event.isComposing || event.defaultPrevented) return;

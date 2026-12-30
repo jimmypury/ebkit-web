@@ -176,6 +176,8 @@
 .quality-cat { padding: 1px 7px; border-radius: 5px; background: #e9f3ee; color: var(--deep, #0c533f); font-weight: 600; }
 .quality-page { color: #314941; font-weight: 600; }
 .quality-tag { padding: 1px 7px; border-radius: 999px; background: var(--mint, #e7f3ed); color: var(--deep, #0c533f); font-weight: 600; }
+.quality-line-pending { background: #f7efe4; color: #86440f; }
+.quality-line-ignored { background: #eef0ef; color: #53665d; }
 .quality-item-body { display: grid; gap: 2px; min-width: 0; }
 .quality-title { font-size: 14px; font-weight: 660; color: var(--ink, #193731); overflow-wrap: anywhere; }
 .quality-reason { font-size: 13px; line-height: 1.65; color: #3d514c; overflow-wrap: anywhere; }
@@ -203,7 +205,6 @@
 .quality-nav .btn { min-height: 38px; font-size: 13px; }
 .quality-links .btn { min-height: 32px; padding: 4px 10px; font-size: 12px; }
 .quality-links a[aria-disabled="true"] { opacity: .45; pointer-events: none; }
-.quality-note { margin: 0; line-height: 1.55; font-size: 12px; color: var(--muted, #60706c); }
 
 @media (max-width: 640px) {
   #quality-dialog {
@@ -241,11 +242,9 @@
   .quality-foot { padding: 7px 10px 9px; gap: 6px; }
   .quality-nav .btn, .quality-links .btn { min-height: 44px; padding-inline: 12px; font-size: 13px; flex: 1 1 auto; }
   .quality-nav .btn.primary { flex-basis: 100%; }
-  .quality-note { font-size: 11px; }
 }
 
 @media (max-height: 560px) {
-  .quality-note { display: none; }
   .quality-stats { padding-block: 5px; }
   .quality-notices { max-height: 20dvh; }
 }

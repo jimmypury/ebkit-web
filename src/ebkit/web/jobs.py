@@ -5,6 +5,7 @@ import json
 import multiprocessing as mp
 import re
 import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -36,6 +37,31 @@ def page_range(value, total):
     return sorted(pages)
 
 
+def _prepare_source(folder, source, progress):
+    """Keep the input immutable. Publish image and its page map together for retries."""
+    from ebkit.conversion.ingest import InputError
+    from ebkit.conversion.preprocess import prepare_pdf
+
+    target = folder / 'prepared'
+    if not target.exists():
+        plan = json.loads((folder / 'preprocess.json').read_bytes())
+        with tempfile.TemporaryDirectory(dir=folder) as temp:
+            stage = Path(temp) / 'result'
+            stage.mkdir(mode=0o700)
+            try:
+                summary = prepare_pdf(source, stage / 'input.pdf', plan['pages'], plan['options'],
+                                      lambda p, label: progress(min(30, int(p * .3)), label))
+            except ValueError as error:
+                raise InputError(str(error)) from None
+            atomic_write_text(stage / 'geometry.json', json.dumps(summary, ensure_ascii=False, allow_nan=False))
+            stage.rename(target)
+    pdf = target / 'input.pdf'
+    info = target / 'geometry.json'
+    if pdf.resolve() != pdf or info.resolve() != info or not pdf.is_file() or not info.is_file():
+        raise InputError('图像预处理副本不完整，请从原任务重新生成')
+    return pdf, json.loads(info.read_bytes())
+
+
 def _child(folder: Path, name: str, config: dict, pipe):
     from ebkit.conversion.ingest import InputError
     from ebkit.conversion.pipeline import convert
@@ -49,8 +75,18 @@ def _child(folder: Path, name: str, config: dict, pipe):
         source = folder / ('input' + Path(name).suffix.lower())
         engine = config.pop('layout_engine', 'auto')
         refresh = config.pop('refresh_pages', ())
-        result = convert(source, output, name, config, progress, layout_engine=engine,
+        geometry = None
+        report_progress = progress
+        if (folder / 'preprocess.json').is_file():
+            source, geometry = _prepare_source(folder, source, progress)
+
+            def report_progress(percent, stage):
+                progress(30 + int(percent * .70), stage)
+
+        result = convert(source, output, name, config, report_progress, layout_engine=engine,
                          checkpoint_dir=folder / 'checkpoints', refresh_pages=refresh)
+        if geometry is not None:
+            result['preprocessing'] = geometry
         atomic_write_text(output / 'report.json', json.dumps(result, ensure_ascii=False, indent=2))
         pipe.send(('done', {k: result[k] for k in SUMMARY_KEYS}))
     except InputError as error:
@@ -162,6 +198,26 @@ class Jobs:
             name = Path(old['name']).stem.removesuffix(' · 重排')[:245] + ' · 重排.pdf'
             return self.submit(new_id, name, config, local_reflow=True)
 
+    def preprocess(self, ident, config, pages, options):
+        """Queue a local-only derivative. Splitting changes physical page numbers."""
+        with self.lock:
+            old = self.get(ident)
+            pdf = self.root / ident / 'output' / 'book.pdf'
+            if old['status'] != 'done' or pdf.resolve() != pdf or not pdf.is_file():
+                raise ValueError('原任务 PDF 不可用')
+            new_id = uuid.uuid4().hex
+            folder = self.root / new_id
+            folder.mkdir(mode=0o700)
+            source = folder / 'input.pdf'
+            try:
+                source.hardlink_to(pdf)
+            except OSError:
+                shutil.copyfile(pdf, source)
+            atomic_write_text(folder / 'preprocess.json', json.dumps(
+                dict(pages=pages, options=options), ensure_ascii=False, allow_nan=False))
+            name = Path(old['name']).stem.removesuffix(' · 图像处理')[:240] + ' · 图像处理.pdf'
+            return self.submit(new_id, name, config, local_reflow=True)
+
     def incremental(self, ident, config, pages):
         """Start from the original, never from a proofread artifact or its mutable draft."""
         from ebkit.conversion.checkpoints import copy_checkpoints
@@ -176,6 +232,8 @@ class Jobs:
             forced = sorted(set(refresh).union(old.get('refresh_pages', [])))
             suffix = Path(old['name']).suffix.lower()
             source = self.root / ident / ('input' + suffix)
+            if (source.parent / 'preprocess.json').is_file():
+                source = source.parent / 'prepared' / 'input.pdf'
             if suffix not in ('.zip', '.pdf') or source.resolve() != source or not source.is_file():
                 raise ValueError('原始上传文件缺失，请重新上传')
             new_id = uuid.uuid4().hex
@@ -186,7 +244,7 @@ class Jobs:
                 target.hardlink_to(source)
             except OSError:
                 shutil.copyfile(source, target)
-            copy_checkpoints(source.parent / 'checkpoints', folder / 'checkpoints', set(refresh))
+            copy_checkpoints(self.root / ident / 'checkpoints', folder / 'checkpoints', set(refresh))
             name = Path(old['name']).stem.removesuffix(' · 增量')[:245] + ' · 增量' + suffix
             return self.submit(new_id, name, config, incremental=True, refresh_pages=forced,
                                local_reflow=old.get('local_reflow', False))

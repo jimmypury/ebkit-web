@@ -1,6 +1,7 @@
 """一份上传生成一套独立成品。坐标在 OCR 输入与 PDF 之间以千分比传递。"""
 from __future__ import annotations
 
+import json
 import posixpath
 import re
 import statistics
@@ -15,6 +16,7 @@ import fitz
 from . import models, ocr
 from .checkpoints import Checkpoints
 from .coverage import assess, deduplicate
+from .document import PAGE_SCHEMA, clip_box, native_rows, rapid_row
 from .epub import write_epub
 from .formula import FormulaBook
 from .ingest import InputError, open_book
@@ -32,15 +34,22 @@ class LocalReader:
             from rapidocr_onnxruntime import RapidOCR
 
             self.engine = RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
-        results, _ = self.engine(image)
+        self.rejected = []
+        try:
+            results, _ = self.engine(image, return_word_box=True, text_score=0.0)
+        except (IndexError, TypeError, ValueError, ZeroDivisionError):
+            # Some unusual CTC sequences cannot be converted to character boxes.
+            # Keep line recognition available without manufacturing positions.
+            results, _ = self.engine(image)
         lines = []
-        for corners, text, confidence in results or []:
-            xs, ys = zip(*corners)
-            if text.strip() and confidence >= 0.50:
-                lines.append({'text': text.strip(), 'confidence': float(confidence), 'box': [
-                    float(min(xs)*1000/width), float(min(ys)*1000/height),
-                    float(max(xs)*1000/width), float(max(ys)*1000/height),
-                ]})
+        for result in results or []:
+            row = rapid_row(result, width, height)
+            if not row:
+                continue
+            if row['confidence'] < 0.50:
+                self.rejected.append(dict(row, flags=['weak_detection'], engine='rapidocr'))
+            else:
+                lines.append(row)
         return lines
 
 
@@ -104,7 +113,7 @@ def _render(page, edge):
     return page.get_pixmap(matrix=fitz.Matrix(scale, scale), colorspace=fitz.csRGB, alpha=False)
 
 
-def _overlay(page, rows, native, font):
+def _overlay(page, rows, native, font, *, evidence=None):
     from .pdf_text import _writer_matrix
 
     writer = fitz.TextWriter(page.rect)
@@ -124,6 +133,8 @@ def _overlay(page, rows, native, font):
             continue
         writer.append((box.x0, box.y0 + font.ascender * size), text, font=font, fontsize=size)
         added.append((text, size, box * page.derotation_matrix))
+        if evidence is not None:
+            evidence.append(dict(row, text=text))
     if added:
         page.wrap_contents()
         writer.write_text(page, render_mode=3, matrix=_writer_matrix(page))
@@ -256,7 +267,13 @@ def _fill_unread_lines(page, rows, rapid, coverage, event):
                     or any((region & rect).get_area() > .45 * region.get_area() for rect in known)):
                 continue
             known.append(region)
-            rows.append(dict(row, box=list(region * fitz.Matrix(1000/width, 1000/height))))
+            to_page = fitz.Matrix(pix.width / 1000, pix.height / 1000) * fitz.Matrix(
+                1, 0, 0, 1, pix.x, pix.y) * fitz.Matrix(1000 / (width * zoom), 1000 / (height * zoom))
+            mapped = dict(row, box=list(region * fitz.Matrix(1000/width, 1000/height)), engine='rapidocr')
+            if row.get('characters'):
+                mapped['characters'] = [dict(ch, box=clip_box(list(fitz.Rect(ch['box']) * to_page)))
+                                        if ch.get('box') else ch for ch in row['characters']]
+            rows.append(mapped)
             found += 1
             matched = True
         missing -= int(matched)
@@ -271,12 +288,18 @@ def _recognize(page, index, reader, cache, warnings, coverage, *, local_only):
     # Supplemental checks on pages previously considered complete never expand
     # the set of pages sent to an external service.
     params = [local_only, page.rotation]
+    # Reuse paid remote responses recorded before character boxes were added.
+    # Only local recognizers need to run again to provide the new evidence.
+    if local_only or not reader.remote:
+        params.append(PAGE_SCHEMA)
     saved = cache.get('ocr', index, params)
     if saved is not None:
         reader.events.append(dict(saved['event'], cached=True, attempted=False))
-        return saved['rows']
+        return saved['rows'], saved.get('rejected', [])
     pix = _render(page, 2000)
     image = pix.tobytes('jpeg', jpg_quality=91)
+    if hasattr(reader.rapid, 'rejected'):
+        reader.rapid.rejected = []
     try:
         if local_only:
             with ocr.Reader({}, reader.rapid) as local:
@@ -287,11 +310,12 @@ def _recognize(page, index, reader, cache, warnings, coverage, *, local_only):
     except models.ModelError as error:
         raise InputError(str(error)) from None
     event = reader.events[-1]
+    rejected = getattr(reader.rapid, 'rejected', [])
     if coverage['supplement']:
         _fill_unread_lines(page, rows, reader.rapid, coverage, event)
     if not event['fallback']:
-        cache.put('ocr', dict(rows=rows, event=event), index, params)
-    return rows
+        cache.put('ocr', dict(rows=rows, rejected=rejected, event=event), index, params)
+    return rows, rejected
 
 
 def convert(source: Path, out: Path, name: str, config: dict, progress, *, layout_engine='auto',
@@ -345,11 +369,12 @@ def convert(source: Path, out: Path, name: str, config: dict, progress, *, layou
             needs = initial or coverage['supplement'] or i in refresh
             local_only = bool(reader.remote and not initial and i not in refresh)
             added = []
+            evidence = []
             lines = native
             if needs:
                 actual = 'rapidocr' if local_only or reader.disabled else reader.engine
                 progress(pct, f'{ocr.NAMES[actual]} 识别页面 {i} / {total}')
-                rows = _recognize(page, i, reader, cache, warnings, coverage, local_only=local_only)
+                rows, rejected = _recognize(page, i, reader, cache, warnings, coverage, local_only=local_only)
                 if reader.remote and not local_only and reader.events[-1]['attempted']:
                     counts['vision_calls'] += 1
                     attempted.append(i)
@@ -377,7 +402,12 @@ def convert(source: Path, out: Path, name: str, config: dict, progress, *, layou
                             coverage['refresh_note'] = replaced['skipped'][0]['reason']
                 if font is None:
                     font = fitz.Font('china-s')
-                added = _overlay(page, rows, [] if bad else native, font)
+                added = _overlay(page, rows, [] if bad else native, font, evidence=evidence)
+                if reader.events[-1]['engine'] == 'remote':
+                    for row in evidence:
+                        row.setdefault('engine', 'remote')
+                # A rejected line may be inspected and inserted manually, never published by default.
+                evidence.extend(rejected)
                 if added:
                     added_pages.append(i)
                     # OCR 已给出阅读顺序，同一行右侧文本框可能比左侧高出一两个像素。
@@ -388,6 +418,12 @@ def convert(source: Path, out: Path, name: str, config: dict, progress, *, layou
                     lines = []
                 if bad and not coverage.get('replaced_hidden'):
                     warnings.append(f'第 {i} 页原有文字疑似乱码，PDF 中仍可能保留原乱码。')
+            if not bad:
+                evidence.extend(native_rows(page, native))
+            # Persist dense per-character data one page at a time. The whole-book
+            # layout pass only needs lightweight (text, size, rectangle) tuples.
+            (Path(work) / f'lines-{i}.json').write_text(
+                json.dumps(evidence, ensure_ascii=False, allow_nan=False), encoding='utf-8')
             # 有 OCR 层的扫描 PDF 仍需视觉版面分割。是否需要补字与是否有图互相独立。
             scan = coverage['scan'] or largest >= .72 or source.suffix.lower() == '.zip' or not native
             unresolved = bool(coverage['supplement'] and (not added or reader.events[-1].get('unresolved_lines')))
@@ -461,7 +497,7 @@ def convert(source: Path, out: Path, name: str, config: dict, progress, *, layou
             page = doc[n-1]
             recover_semantics(record['blocks'], toc=toc, page_no=n, page_rect=page.rect)
             snapshot(out / 'semantic', page, record['blocks'], source='ocr' if n in recognized else 'pdf',
-                     margins=record['margins'])
+                     margins=record['margins'], rows=json.loads((Path(work) / f'lines-{n}.json').read_bytes()))
             for block in record['blocks']:
                 roles[block['kind']] = roles.get(block['kind'], 0) + 1
         formula_report = formulas.finish(out, warnings)

@@ -54,10 +54,10 @@
           <label class="check"><input type="checkbox" id="batch-regex">使用正则表达式</label>
           <label class="check"><input type="checkbox" id="batch-ignore-case">忽略大小写</label>
         </div>
-        <p class="hint" id="batch-regex-hint" hidden>最多 200 个字符，独立进程运行并限时 10 秒；支持普通分组、命名分组与 \\1 引用；行内标记不参与匹配。</p>
+        <p class="hint" id="batch-regex-hint" hidden>最多 200 字符，限时 10 秒。支持分组和 \\1 引用。</p>
       </div>
       <div class="batch-group" data-batch-group="cjk_spaces" hidden>
-        <p class="hint">删除汉字与中文标点之间的多余空格（如“中 文”改为“中文”），保留数字、英文两侧空格与行内标记。</p>
+        <p class="hint">仅清理汉字和中文标点之间的空格。</p>
       </div>
       <div class="batch-group" data-batch-group="heading_level" hidden>
         <div class="tools batch-inline">
@@ -68,7 +68,6 @@
           </select></label>
           <label id="batch-level-field" hidden>目标级别 <select id="batch-heading-level"></select></label>
         </div>
-        <p class="hint">只调整标题块层级（1–6 级），不修改文字；已达边界或目标相同的标题会跳过。</p>
       </div>
       <div class="batch-group" data-batch-group="margin" hidden>
         <div class="tools batch-inline">
@@ -82,22 +81,20 @@
             <label class="check"><input type="checkbox" id="batch-role-page_number" checked>页码</label>
           </fieldset>
         </div>
-        <p class="hint">只改变是否进入 EPUB；PDF 原页不变，已排除的正文不受影响。</p>
+        <p class="hint">仅影响 EPUB，PDF 原页不变。</p>
       </div>
       <div class="batch-group" id="batch-protect" data-batch-group="text">
         <div class="tools batch-checks">
-          <label class="check"><input type="checkbox" id="batch-include-excluded">同时处理已排除的块（默认跳过）</label>
-          <label class="check" id="batch-edited-option"><input type="checkbox" id="batch-include-edited">同时处理已人工校订的块（默认跳过）</label>
+          <label class="check"><input type="checkbox" id="batch-include-excluded">包含已排除的块</label>
+          <label class="check" id="batch-edited-option"><input type="checkbox" id="batch-include-edited">包含人工校订的块</label>
         </div>
-        <p class="hint">始终保护公式、表格结构、行内公式与上下标标记。</p>
       </div>
       <details class="batch-details">
         <summary>使用说明与限制</summary>
         <ul>
-          <li>单次预览最多 500 项；超过时请缩小页码范围分段处理。</li>
-          <li>应用前会重新核对草稿版本、范围与所选项目，过期预览不会写入；校验失败时整批不生效。</li>
-          <li>修改页会重新进入待校状态；可在“历史”中一次撤回整批，原书与此前导出保留。</li>
-          <li>需要按页重新识别？请返回任务页使用“增量转换”选择页码；此面板不调用 OCR 或远程模型。</li>
+          <li>每次最多预览 500 项。草稿更新后需重新预览。</li>
+          <li>保留公式、上下标标记和表格结构。</li>
+          <li>修改页需重新核对。可在“历史”中恢复整批修改前的版本。</li>
         </ul>
       </details>
       <section id="batch-result" aria-live="polite" hidden>
@@ -209,8 +206,7 @@
     }
     els.from.max = els.to.max = info.total;
     const page = api.page?.() || 1;
-    els.scope.textContent = `当前第 ${page} 页 / 共 ${info.total} 页 · 草稿版本 ${info.revision}` +
-      ` · 已校订 ${(info.reviewed_pages || []).length} 页`;
+    els.scope.textContent = `第 ${page} / ${info.total} 页 · 草稿版本 ${info.revision}`;
   }
 
   function buildSpec() {
@@ -314,7 +310,7 @@
       : "";
     els.empty.hidden = data.total_hits > 0;
     els.empty.textContent = data.total_hits ? "" :
-      "没有找到可修改的命中项。请调整操作、查找内容或页码范围；若目标块已人工校订或被排除，可勾选对应的处理选项。";
+      "请检查页码范围和筛选选项。";
     updateSelection();
     els.result.scrollIntoView({ block: "start" });
   }
@@ -363,7 +359,7 @@
       const data = await api.api("/batch/preview", "POST", request, undefined, 180000);
       preview = { ...data, body: request };
       renderPreview(data);
-      setStatus(data.total_hits ? `预览已生成 · 版本 ${data.revision}` : "");
+      setStatus("");
       updateScope();
     } catch (error) {
       const message = error?.message || "生成预览失败，请重试。";
@@ -410,9 +406,7 @@
       const pages = batch.pages || [];
       clearPreview();
       showError();
-      setStatus(`已应用 ${count} 项修改，版本 ${result.revision}。` +
-        (pages.length ? `第 ${pages.join("、")} 页已重新进入待校状态。` : "") +
-        "可在“历史”中一次撤回本次批量修改。", "success");
+      setStatus(`版本 ${result.revision} · 已应用 ${count} 项修改，${pages.length} 页待核对。可从“历史”恢复。`, "success");
       const refreshed = await api.refresh();
       updateScope();
       if (!refreshed) {

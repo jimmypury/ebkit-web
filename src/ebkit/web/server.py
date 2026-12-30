@@ -16,6 +16,7 @@ from starlette.datastructures import UploadFile
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from ebkit.conversion.models import ModelError, probe
+from .job_archives import mount_archives
 from .jobs import Jobs
 from .proof_api import mount_proof
 from .settings import Settings
@@ -74,7 +75,8 @@ def create_app(home: Path | None = None, env: Path | None = None):
             if not length.isdigit() or len(length) > 12 or 'transfer-encoding' in request.headers:
                 return JSONResponse({'detail': '请提供确定的请求长度'}, status_code=411)
             maximum = MAX_UPLOAD + 65536 if request.url.path == '/api/jobs' else 32768
-            if request.method == 'PUT' and request.url.path.endswith('/proof'):
+            if ((request.method == 'PUT' and request.url.path.endswith('/proof')) or
+                    (request.method == 'POST' and request.url.path.endswith(('/table', '/table/export')))):
                 maximum = 8 * 1024**2
             if int(length) > maximum:
                 return JSONResponse({'detail': '上传文件或请求过大'}, status_code=413)
@@ -96,6 +98,7 @@ def create_app(home: Path | None = None, env: Path | None = None):
 
     app.mount('/static', StaticFiles(directory=STATIC), name='static')
     proof_busy = mount_proof(app, jobs, STATIC, FILES, _json, settings)
+    archive_busy = mount_archives(app, jobs, FILES, _json)
 
     @app.get('/api/settings')
     def get_settings():
@@ -212,6 +215,8 @@ def create_app(home: Path | None = None, env: Path | None = None):
     def remove(ident: str):
         with jobs.lock:
             find(ident)
+            if archive_busy(ident):
+                raise HTTPException(409, '该任务正在打包下载，请稍后再删除')
             if proof_busy(ident):
                 raise HTTPException(409, '该任务正在读取校订页面或导出，请稍后再删除')
             try:

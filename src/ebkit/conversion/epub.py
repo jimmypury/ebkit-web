@@ -97,7 +97,8 @@ body {
 .flow sup, .flow sub { font-size: 0.75em; line-height: 0; }
 .flow .table-wrap { margin: 1em 0; overflow-x: auto; }
 .flow table { margin: auto; border-collapse: collapse; max-width: 100%; width: 100%; font-size: 0.91em; }
-.flow td { padding: 0.3em 0.45em; border: 1px solid #899895; text-align: left; overflow-wrap: anywhere; }
+.flow td, .flow th { padding: 0.3em 0.45em; border: 1px solid #899895; text-align: left; overflow-wrap: anywhere; }
+.flow th { font-weight: bold; }
 .flow .formula img, .flow .table img { background-color: white; }
 .flow .math-inline { vertical-align: middle; background-color: white; }
 .flow math { display: none; }
@@ -511,7 +512,7 @@ def _sections(pages, toc):
     begin = 1
     size = 0
     for n, page in enumerate(pages, 1):
-        if n > begin and (n in starts or size >= 80000 or n - begin >= 40):
+        if n > begin and not page.get('continued_table') and (n in starts or size >= 80000 or n - begin >= 40):
             yield begin, n
             begin, size = n, 0
         size += len(page['text'])
@@ -1120,6 +1121,31 @@ def _flow_body(zf, manifest, pages, begin, end, labels, width):
         text = caption.get('text', '')
         return escape(_clean(text)), _clean(text)
 
+    def page_marker(number):
+        return (f'<span id="page-{number:0{width}d}" epub:type="pagebreak" '
+                f'role="doc-pagebreak" title={quoteattr(labels["page"].format(n=number))}></span>')
+
+    def table_rows(block, marker=''):
+        header_rows = block.get('grid', {}).get('header_rows', 0)
+        for r, row in enumerate(block['rows']):
+            tag = 'th' if r < header_rows else 'td'
+            cells = []
+            for cell in row:
+                attrs = ''
+                if isinstance(cell, dict):
+                    for key in ('rowspan', 'colspan'):
+                        try:
+                            span = int(cell.get(key, 1))
+                        except (TypeError, ValueError):
+                            span = 1
+                        if span > 1:
+                            attrs += f' {key}="{span}"'
+                    cell = cell.get('text', '')
+                content = escape(_clean(cell)).replace('\n', '<br/>')
+                cells.append(f'<{tag}{attrs}>{marker}{content}</{tag}>')
+                marker = ''
+            yield '<tr>' + ''.join(cells) + '</tr>'
+
     def render_region(block, number, index, caption):
         kind = block['kind']
         caption_html = caption_plain = None
@@ -1127,21 +1153,9 @@ def _flow_body(zf, manifest, pages, begin, end, labels, width):
             caption_html, caption_plain = caption_parts(caption)
         if block.get('rows'):
             lines = ['<figure class="table">', '<div class="table-wrap"><table><tbody>']
-            for row in block['rows']:
-                cells = []
-                for cell in row:
-                    attrs = ''
-                    if isinstance(cell, dict):
-                        for key in ('rowspan', 'colspan'):
-                            try:
-                                span = int(cell.get(key, 1))
-                            except (TypeError, ValueError):
-                                span = 1
-                            if span > 1:
-                                attrs += f' {key}="{span}"'
-                        cell = cell.get('text', '')
-                    cells.append(f'<td{attrs}>{escape(_clean(cell))}</td>')
-                lines.append('<tr>' + ''.join(cells) + '</tr>')
+            lines.extend(table_rows(block))
+            for source_page, part in block.get('continuations', ()):
+                lines.extend(table_rows(part, page_marker(source_page)))
             lines.append('</tbody></table></div>')
             if caption_html is not None:
                 lines.append(f'<figcaption>{caption_html}</figcaption>')
@@ -1214,10 +1228,7 @@ def _flow_body(zf, manifest, pages, begin, end, labels, width):
     previous = ''
     for number in range(begin, end):
         blocks = pages[number - 1]['blocks']
-        marker = (
-            f'<span id="page-{number:0{width}d}" epub:type="pagebreak" '
-            f'role="doc-pagebreak" title={quoteattr(labels["page"].format(n=number))}></span>'
-        )
+        marker = '' if pages[number - 1].get('continued_table') else page_marker(number)
         first = blocks[0] if blocks else None
         if (previous and first is not None and (number, 0) not in consumed
                 and first.get('kind') == 'paragraph'

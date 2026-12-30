@@ -79,19 +79,29 @@ flowchart TD
 
 “智能混合”只在本机工作，整书、手动选区和自动取字使用同一套策略（常量与入口在 `ebkit.conversion.ocr`）：
 
-1. 扫描页先用 RapidOCR 取行框、文字与置信度（原始分数，范围 0～1；低于 0.50 的行在进入行列表前已丢弃）。
-2. 满足任一条件才考虑升级：有行置信度低于 `LOW_CONFIDENCE`（当前 0.80）；或有行含异常字符（替换字符 `U+FFFD`、私用区字符、控制字符、空框 `□`/`▯` 等，见 `SUSPICIOUS_RE`）。同时至少要有一行规范化后不少于 4 个字符，才算存在“可对齐的候选”；只有一两个字符的选区不会调用专用模型。
+1. 扫描页先用 RapidOCR 取行框、文字与置信度。全页检测中分数低于 0.50 的非空行以 `weak_detection` 保留在校验窗口，不自动写入正文或 PDF。
+2. 行分数或可见字符分数低于 0.80、存在替换字符、私用区字符、控制字符、空框等异常时，会考虑升级。至少要有一行规范化后达到 4 个字符，只有一两个字符的选区不会调用专用模型。高分行中的低分字符可以触发复核，不能单独授权自动改字。
 3. 没有低置信度或异常字符的页面直接沿用 RapidOCR，不启动专用模型，也不增加耗时。专用引擎由 `ocr.hybrid_engine()` 选择：优先 GLM-OCR（更小），其次 DeepSeek-OCR 2；要求 RapidOCR 可用、llama.cpp 运行程序通过校验且该模型的权重文件完整。高置信度页面的跳过不会阻止同一本书中后续低置信度页面升级。
 4. 需要升级但本机没有可用专用模型时，保留 RapidOCR 基础结果并记录 `hybrid_outcome: "no_specialist"`，在任务警告和选区 `warning` 中说明；这不视为错误。安装专用模型后，缓存键随 `hybrid_engine()` 的结果变化而重算。
-5. 专用模型转录整页后仍用 RapidOCR 行框定位。若匹配行数为 0 或不足基础行数的一半，视为无法可靠对齐：保留全部基础文字并记录一项 `unreliable_alignment`，不写入不可信的替换。
+5. 专用模型转录整页后仍用 RapidOCR 行框定位。若匹配行数为 0 或不足基础行数的一半，视为无法可靠对齐。保留全部基础文字，记录对应冲突或 `unreliable_alignment`。
 6. 对齐可靠时逐行比较，**始终保留原行框**。只有基础行本身低置信或含异常字符，且专用文字不改变数字、单位或运算符、也不引入新的异常字符时，才采用专用文字。以下差异一律保留基础文字并记入不确定项：
    - `high_confidence_diff`：专用模型改动了高可信且无异常字符的行（“保留高可信文字”）。
-   - `digit_conflict`：数字、单位或运算符不一致；仅允许原行夹在拉丁字母间的有限 `0`/`o` 纠正（如 `B00k782`→`Book 782`），`A0B`→`AOB`、`782`→`783` 等均拒绝。
+   - `digit_conflict` 表示数字、中文数词或运算符不一致。只允许拉丁词内有限的 `0`/`o` 纠正，例如 `B00k782`→`Book 782`。`A0B`→`AOB`、`782`→`783` 等均拒绝。
+   - `unit_conflict` 表示检测到计量单位或币种变化，例如 `10 毫克` 与 `10 千克`、`mW` 与 `MW`。规则覆盖常用单位，生僻符号和上下文仍需人工检查。
+   - `unmatched` 表示可疑行未能与候选可靠匹配。
    - `suspicious_candidate`：专用候选引入了异常字符。
 
-因此，混合页的**实际引擎** `engine` 只有在至少采纳一行专用文字时才是专用引擎 ID，否则是 `rapidocr`；`matched_lines` 记录对齐行数，`upgraded` 表示是否实际采纳，`uncertain`/`uncertain_items` 记录保守保留的差异（最多 20 项，不含正文文字，仅含类型、基础行号、千分比行框与置信度）。
+混合页仅在实际采纳至少一行专用文字时将 `engine` 标为专用引擎。`matched_lines` 是可靠匹配的行数，`upgraded` 表示是否采纳过候选。新报告完整保存 `uncertain_items`，不再截断至 20 项。旧报告只剩部分明细时，质量检查另列未展开数量。
+
+`alignment_status` 区分完全一致 `exact`、有安全改字 `corrected`、部分匹配 `partial`、拒绝风险差异 `conflict`、无法可靠对齐 `unreliable`。缺行、多余转录或存在风险差异时不会报告一致。框选复用相同策略，`needs_review` 为真时自动取字保留原内容供人工选择。
 
 该模式不会自动外发：即使工作台启用了远程识图或目录决策，混合模式也不会调用远程 OCR；目录决策仍按独立配置生效。选区按框取字或自动 OCR 使用同一策略，返回实际 `engine`（`rapidocr` 或专用 ID）、`requested: "hybrid"`、`upgraded` 与 `reason`；无专用模型、回退或存在风险差异时在 `warning` 中提示。检查点按实际可用模型和 `HYBRID_POLICY_VERSION` 区分；本页回退或专用模型被停用时不写入 OCR 检查点，下次任务会重新尝试升级。
+
+### 页面识别证据与校订版本
+
+第 2 版页面快照包含 `geometry`、`blocks`、`lines` 和行内资源。页、行及字符框使用页面显示方向的千分比，表格的 `grid.x`、`grid.y` 则相对于表格框。每个识别行有稳定的页内标识，可关联 `block_id`。`text` 是初次转换采用的文字，`original_text` 保留基础识别。可用时另存 `candidate`、`candidate_engine`、`characters` 和 `flags`。基础模型的字符框是估算位置，无法匹配时不给出坐标。原生 PDF 缺少 OCR 分数时按未知处理。
+
+原始证据存于本机任务。浏览器提交内容块及当前页 `line_reviews`，由服务端对照原快照验证行标识。复核标记可为 `confirmed`、`corrected`、`ignored`，缺省表示待处理。版本历史分别记录文字和复核状态，旧快照无识别行时继续支持块级编辑。[逐行操作](web-conversion.md#逐行校验)
 
 ### 校订选区
 
@@ -215,9 +225,9 @@ POSIX 上同一 llama.cpp 运行程序同时只允许一个专用推理进程工
 任务列表在尝试 OCR 后显示所选引擎、实际使用页数和回退情况。下载报告（任务 `output/report.json`）中的字段如下，旧任务缺少新字段时视为未知：
 
 - `ocr_summary`：`engine`（请求的引擎）、`fallback`、`attempted`（仅本次真实尝试的页数，缓存命中不计）、`used`（按实际引擎统计 `lines>0` 的页，含缓存命中页）、`fallback_pages`、`cached_pages`、`low_confidence_threshold`（当前 0.80）、`low_confidence_pages`、`suspicious_pages`、`upgraded_pages`、`uncertain_pages`。仅混合模式另有 `hybrid` 对象：`policy`（`HYBRID_POLICY_VERSION`）、`specialist`（实际选中的专用模型 ID 或 `null`）、`upgraded_pages`、`reviewed_pages`、`skipped_pages`、`no_specialist_pages`、`disabled_pages`、`fallback_pages`、`low_confidence_pages`、`suspicious_pages`、`uncertain_pages`；其他引擎的 `hybrid` 为 `null`。
-- `ocr_details`：按物理页记录 `requested`、`engine`（实际产出最终文字的引擎；`none` 表示未识别到文字）、`attempted`、`fallback`、`matched_lines`、`lines`、`anchor_lines`、`reason`（中文说明，异常或混合页更完整）、`low_confidence`（基础 RapidOCR 行中低于阈值的行数）、`min_confidence`（最低基础置信度或 `null`）、`suspicious`（最终文字中含异常字符的行数）。混合页另有 `specialist`、`upgraded`、`upgrade_reasons`（`low_confidence` / `suspicious`）、`hybrid_outcome`（`upgraded`：采纳了专用文字；`reviewed`：专用模型跑过但未改动基础文字（一致或差异被保守拒绝）；`skipped`：无需升级或可对齐内容不足；`no_specialist`：无可用专用模型；`disabled`：先前永久失败后本书不再尝试；`fallback`：升级尝试失败/空结果/对齐不可靠而保留基础结果）、`uncertain` 与 `uncertain_items`。`uncertain_items` 最多 20 项，每项仅 `kind`、`index`、`box`、`confidence`，不包含正文文字。缓存命中页保留原事件并标记 `cached: true`、`attempted: false`。启用常驻推理时，事件还可能带 `local_path`（`resident` 或 `short`）和 `local_notice`（中文回退说明，如低内存改用短进程）。
+- `ocr_details` 按物理页记录请求与实际引擎、回退、基础行数、匹配行数、低分行数、最低行分数及异常行数。混合页的 `upgrade_reasons` 可含 `low_confidence`、`low_character`、`suspicious`。`hybrid_outcome` 区分采纳、复核、跳过、缺少专用模型、停用和回退。`reviewed` 仅表示已运行专用模型且没有采纳修改，请结合 `alignment_status` 判断是否一致。`uncertain_items` 仅含 `kind`、`index`、`box`、`confidence`。`exact_lines`、`rejected_lines`、`unmatched_lines`、`extra_lines` 和 `auto_corrected_lines` 分别记录一致、拒绝、未匹配、多余转录和自动修改数量。缓存命中页保留原事件，标记 `cached: true`、`attempted: false`。常驻推理还可能带 `local_path` 和 `local_notice`。
 - `ocr_page_numbers` 只统计实际写入新文字层的页。`vision_calls`、`vision_attempted_pages` 和 `vision_page_numbers` 只涉及本次整书远程识图；混合模式恒为 0。单次测试和校订选区的调用单独发生，不计入原任务报告。
-- 质量检查中心只读取报告与当前校订草稿，据上述字段生成低置信度、异常字符、识别回退、混合升级/不确定项与无专用模型提示，不会因此调用远程或重新识别。
+- 质量检查中心读取报告、原始页面快照与当前校订草稿，生成低分字符、异常行、回退和模型分歧等提示，检查过程不会调用远程或重新识别。
 
 部署后先用三行中英文图片验证。对每个本机引擎运行合成图测试，切换引擎后保存并刷新。上传原始扫描图片 ZIP，检查报告中没有意外回退，再逐行核对 PDF、EPUB 和原图。另用输入含数字变化的样例确认不强行替换原数字。远程回归在本机回环服务器验证请求结构、密钥隔离、版本冲突和逐次确认，不需要真实网关或用户书籍。
 

@@ -9,8 +9,14 @@
   <link rel="stylesheet" href="/static/proof.css">
   <link rel="stylesheet" href="/static/quality.css">
   <link rel="stylesheet" href="/static/batch.css">
+  <link rel="stylesheet" href="/static/line-review.css">
+  <link rel="stylesheet" href="/static/preprocess.css">
+  <link rel="stylesheet" href="/static/table-editor.css">
   <script defer src="/static/region-ocr.js"></script>
   <script defer src="/static/proof.js"></script>
+  <script defer src="/static/line-review.js"></script>
+  <script defer src="/static/preprocess.js"></script>
+  <script defer src="/static/table-editor.js"></script>
   <script defer src="/static/quality.js"></script>
   <script defer src="/static/batch.js"></script>
   <script defer src="/static/history.js"></script>
@@ -70,6 +76,7 @@
     <section id="viewer" class="panel" aria-labelledby="scan-title">
       <div class="toolbar">
         <h2 id="scan-title">原页</h2>
+        <button class="btn" id="preprocess-open" aria-haspopup="dialog" disabled>图像处理</button>
         <div id="legend"><span class="body-color">正文</span><span class="heading-color">标题</span><span class="figure-color">图表与公式</span><span class="omit-color">已排除</span></div>
         <label class="check"><input type="checkbox" id="boxes" checked>识别框</label>
         <div class="tools zoom">
@@ -108,6 +115,7 @@
     <section id="editor" class="panel" aria-labelledby="edit-title">
       <div class="toolbar">
         <h2 id="edit-title">阅读顺序 <span class="status" id="block-count">0</span></h2>
+        <button class="btn" id="line-review-open" aria-haspopup="dialog" disabled>逐行校验</button>
         <button class="btn plain" id="undo" disabled><svg class="icon" aria-hidden="true"><use href="#undo-icon"/></svg>撤销</button>
         <button class="btn plain" id="redo" disabled title="重做 (Ctrl / ⌘ + Shift + Z)"><svg class="icon" aria-hidden="true"><use href="#redo-icon"/></svg>重做</button>
         <button class="btn plain" id="reset"><svg class="icon" aria-hidden="true"><use href="#reset-icon"/></svg>恢复本页</button>
@@ -122,14 +130,13 @@
       <div id="blocks" aria-label="按阅读顺序编辑内容"></div>
       <div class="strip" id="selection"></div>
     </section>
-    <div class="placeholder" id="loading" role="status"><span class="spinner"></span><strong>正在读取书页…</strong><span>首次打开可能需要几秒钟</span></div>
+    <div class="placeholder" id="loading" role="status"><span class="spinner"></span><strong>正在读取书页…</strong></div>
   </main>
   <footer>
     <div class="tools">
       <span class="autosave tools" title="停止编辑后自动保存，不会抢焦点或打断输入"><label class="check"><input id="autosave" type="checkbox" checked>自动保存</label><input id="autosave-delay" type="number" min="1" max="60" step="1" value="5" inputmode="numeric" aria-label="自动保存空闲等待秒数">秒</span>
       <span id="summary"></span><button id="next-pending" class="btn plain" disabled>下一待校页<svg class="icon" aria-hidden="true"><use href="#right"/></svg></button>
     </div>
-    <span>导出时可选择重建扫描页的 PDF 文字层。</span>
   </footer>
   <dialog id="auto-ocr-dialog" aria-labelledby="auto-ocr-title">
     <form id="auto-ocr-form">
@@ -138,12 +145,10 @@
         <button class="btn square plain" type="button" data-close aria-label="关闭自动识别设置"><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button>
       </div>
       <div class="dialog-content">
-        <label class="check"><input type="checkbox" id="auto-ocr-enabled" checked>移动、缩放、重画或切换类型后自动识别</label>
+        <label class="check"><input type="checkbox" id="auto-ocr-enabled" checked>选框或类型变化后自动识别</label>
         <label class="bar">停止调整后等待<span class="tools"><input type="number" id="auto-ocr-delay" min="0.1" max="60" step="0.1" inputmode="decimal" value="2" required>秒</span></label>
         <label class="bar">本机文字引擎<select id="auto-ocr-engine"><option value="auto">跟随工作台</option></select></label>
         <p class="hint" id="auto-ocr-detail" role="status"></p>
-        <p class="hint">自动识别只在本机运行。普通文字会更新到草稿，可撤销。手工校文、图表和行内标记保留原内容，另列候选。独立公式交给公式模型。</p>
-        <p class="hint">每个区域独立计时，等待范围 0.1–60 秒。此偏好保存在当前浏览器。</p>
       </div>
       <div class="dialog-foot tools"><button type="button" class="btn" data-close>取消</button><button class="btn primary" id="auto-ocr-apply">应用设置</button></div>
     </form>
@@ -154,7 +159,6 @@
       <div class="dialog-content">
         <div class="book-fields"><label>书名<input id="book-name" maxlength="500" required></label><label>作者<input id="author" maxlength="500"></label></div>
         <div class="bar toc-head"><h3>目录书签</h3><button type="button" class="btn" id="add-entry">添加书签</button></div>
-        <p class="hint">按阅读顺序填写层级、标题和原页页码。</p>
         <div id="toc"></div>
       </div>
       <div class="dialog-foot"><p id="toc-error" class="error" role="alert" hidden></p><div class="tools"><button type="button" data-close class="btn">取消</button><button class="btn primary">应用修改</button></div></div>
@@ -163,7 +167,6 @@
   <dialog id="extract-dialog" aria-labelledby="extract-title">
     <div class="bar dialog-head"><h2 id="extract-title">提取框内文字</h2><button class="btn square plain" data-close aria-label="关闭文字提取"><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button></div>
     <div class="dialog-content">
-      <p class="hint">先读取 PDF 文字层。漏字或乱码时，可用 OCR 重新识别框内图像。</p>
       <div class="tools" id="extract-tools">
         <button class="btn" id="read-layer">读取文字层</button>
         <select id="extract-engine" aria-label="框选 OCR 引擎" aria-describedby="extract-info" hidden></select>
@@ -196,7 +199,7 @@
         <strong id="formula-score"></strong>
         <span id="formula-message"></span>
       </div>
-      <p class="hint" id="formula-warning">视觉相似不等于数学正确。请逐项核对符号、上下标和分式。</p>
+      <p class="hint" id="formula-warning">视觉回验仅供参考，请核对符号、上下标和分式。</p>
       <div class="bar formula-field">
         <label for="formula-latex">LaTeX</label>
         <div class="tools">
@@ -204,7 +207,7 @@
           <button class="btn plain" id="formula-copy-mathml">复制 MathML</button>
         </div>
       </div>
-      <textarea id="formula-latex" rows="3" maxlength="2000" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="可在本机识别，或直接输入 LaTeX 后回验。"></textarea>
+      <textarea id="formula-latex" rows="3" maxlength="2000" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="输入 LaTeX…"></textarea>
       <p class="hint" id="formula-copy-message" role="status"></p>
       <textarea id="formula-copy-text" rows="3" aria-label="待复制的内容" readonly hidden></textarea>
     </div>
@@ -223,13 +226,13 @@
   <dialog id="export-dialog" aria-labelledby="export-title">
     <div class="bar dialog-head"><h2 id="export-title">导出校订版</h2><button class="btn square plain" data-close aria-label="关闭导出"><svg class="icon" aria-hidden="true"><use href="#close"/></svg></button></div>
     <div class="dialog-content">
-      <p>EPUB 使用校订后的文字、阅读顺序和图表区域。PDF 默认保留原页与文字层，仅更新书签和书目信息；也可选择重建扫描页的隐藏文字层。</p>
+      <p>EPUB 采用校订内容，PDF 保留原页外观。</p>
       <label class="bar export-mode">PDF 文字层<select id="pdf-mode" aria-describedby="pdf-mode-detail">
         <option value="preserve">保留原 PDF 页面（默认）</option>
         <option value="edited">重建有校订的扫描页</option>
         <option value="all">重建全部适合的扫描页</option>
       </select></label>
-      <p class="hint" id="pdf-mode-detail">保留原版面与原文字层。EPUB 始终使用校订后的正文。</p>
+      <p class="hint" id="pdf-mode-detail"></p>
       <div class="export-status"><p id="export-message" role="status"></p><progress id="progress" max="100" hidden></progress></div>
       <div id="downloads"></div>
     </div>

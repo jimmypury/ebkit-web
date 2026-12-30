@@ -50,6 +50,10 @@ input[type=number]::-webkit-inner-spin-button { appearance: none; }
 .toolbar h2 { margin-right: auto; white-space: nowrap; }
 .toolbar .plain { padding-inline: 6px; }
 .toolbar .btn:not(.plain) { color: var(--green); border-color: #bdd6ca; }
+#editor > .toolbar, #viewer > .toolbar { flex-wrap: wrap; }
+#line-review-open { background: var(--mint); }
+#preprocess-open, .block .table-open { color: var(--green); background: var(--mint); }
+.table-scroll th { background: #e5f4ec; border: 1px solid var(--line); font-weight: 600; }
 .btn[aria-pressed=true], .btn[aria-pressed=true]:hover { color: var(--deep); background: var(--mint); border-color: #b6d6c8; }
 .zoom { gap: 0; background: #f5f6f2; border-radius: 9px; }
 #fit { padding: 0; min-width: 47px; }
@@ -190,7 +194,6 @@ select.kind { color: var(--tone); background-color: var(--wash); border-color: t
 .block .image-text { font: 15px/1.65 system-ui, sans-serif; }
 .table-scroll { overflow-x: auto; margin-top: 10px; }
 .table-info { gap: 8px; flex-wrap: wrap; margin-top: 7px; }
-.table-info .hint { margin: 0; }
 .table-info .btn { color: var(--green); padding: 4px 8px; }
 table { border-collapse: collapse; width: 100%; table-layout: auto; }
 td { padding: 6px; border: 1px solid #cbd8d1; min-width: 88px; }
@@ -218,10 +221,10 @@ dialog { width: min(680px, 94%); }
 .entry select { min-height: 34px; }
 .entry input { font-size: 14px; }
 #export-dialog { width: min(510px, 94%); }
-#extract-dialog .tools, #extract-message { margin-top: 10px; }
+#extract-message:not(:empty) { margin-top: 10px; }
 #extract-tools { flex-wrap: wrap; }
 #extract-engine { margin-left: auto; min-width: 0; max-width: 100%; }
-#extract-info, #reload-ocr { margin-top: 8px; overflow-wrap: anywhere; }
+#extract-info:not(:empty), #reload-ocr { margin-top: 8px; overflow-wrap: anywhere; }
 #extract-message { color: var(--green); font-size: 14px; overflow-wrap: anywhere; }
 #extract-info.caution, #extract-message.caution { color: var(--orange); }
 #extract-info.error, #extract-message.error { color: var(--red); }
@@ -366,7 +369,6 @@ footer .autosave { gap: 5px; font-size: 12px; }
   #selection { min-height: 50px; }
   .block textarea { font-size: 16px; }
   footer { padding: 4px 10px; }
-  footer > span { text-align: right; }
   #summary { display: none; }
 }
 @media (max-width: 540px) {

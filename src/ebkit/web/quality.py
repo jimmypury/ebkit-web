@@ -29,6 +29,8 @@ from urllib.parse import quote
 from fastapi import HTTPException
 from fastapi.responses import Response
 
+from ebkit.conversion import document, ocr
+
 #: 版面区域与语义文字块携带的识别置信度阈值（0–1）。OCR 行置信度阈值由转换阶段的
 #: ``ocr.LOW_CONFIDENCE`` 决定，报告中的 ``ocr_details`` 已给出低置信度行数。
 REGION_LOW_CONFIDENCE = 0.75
@@ -92,17 +94,53 @@ OUTLINE_HARD_KEYS = ('忽略', '未能', '无法', '不足', '过少', '未采�
 UNCERTAIN_TITLES = {
     'high_confidence_diff': ('混合识别保留基础文字', 'medium'),
     'digit_conflict': ('混合识别数字冲突', 'medium'),
+    'unit_conflict': ('混合识别单位冲突', 'medium'),
     'suspicious_candidate': ('混合识别字符异常', 'medium'),
     'unreliable_alignment': ('混合识别对齐不可靠', 'low'),
+    'unmatched': ('混合识别对齐不可靠', 'low'),
     'uncertain': ('混合识别结果不确定', 'medium'),
 }
 UNCERTAIN_REASONS = {
     'high_confidence_diff': '专用模型改动了 {n} 处高可信行，已保守保留基础 OCR 文字；请对照原页核对。',
     'digit_conflict': '专用模型与基础 OCR 在 {n} 处数字、单位或运算符上不一致，已保留基础结果；请重点核对。',
+    'unit_conflict': '专用模型与基础 OCR 在 {n} 处单位上不一致，已保留基础结果；请重点核对。',
     'suspicious_candidate': '专用模型候选文字在 {n} 处引入了异常字符，已保留基础结果；请对照原页核对。',
     'unreliable_alignment': '专用模型结果有 {n} 处无法与原页行框可靠对齐，已保留基础结果；请对照原页核对。',
+    'unmatched': '专用模型结果有 {n} 处无法与原页行框可靠对齐，已保留基础结果；请对照原页核对。',
     'uncertain': '混合识别有 {n} 处不确定项，已保留基础结果；请对照原页核对。',
 }
+
+#: v2 语义页 lines 的行级标记：类型、默认风险、中文标题与简短标记名。
+LINE_FLAG_INFO = {
+    'low_confidence': ('confidence', 'medium', '识别行置信度偏低', '行分偏低'),
+    'low_character': ('confidence', 'medium', '识别行含低分字符', '低分字符'),
+    'suspicious': ('garbled', 'high', '识别行含异常字符', '疑似乱码'),
+    'digit_conflict': ('confidence', 'medium', '混合识别数字冲突', '数字不一致'),
+    'unit_conflict': ('confidence', 'medium', '混合识别单位冲突', '单位不一致'),
+    'high_confidence_diff': ('confidence', 'medium', '混合识别保留基础文字', '高分行有分歧'),
+    'suspicious_candidate': ('confidence', 'medium', '混合识别字符异常', '候选存疑'),
+    'unmatched': ('confidence', 'low', '混合识别对齐不可靠', '未匹配候选'),
+    'auto_corrected': ('confidence', 'low', '识别行已自动校正', '已自动校正'),
+    'weak_detection': ('confidence', 'medium', '识别行检测依据较弱', '疑似漏行'),
+}
+LINE_FLAG_PRIORITY = (
+    'suspicious', 'digit_conflict', 'unit_conflict', 'high_confidence_diff', 'suspicious_candidate',
+    'unmatched', 'low_character', 'low_confidence', 'weak_detection', 'auto_corrected',
+)
+LINE_REVIEW_STATES = ('confirmed', 'corrected', 'ignored')
+LINE_REVIEW_LABELS = {
+    'pending': '待复核', 'confirmed': '已确认', 'corrected': '已修正', 'ignored': '已忽略',
+}
+#: 旧 OCR 事件中的不确定类别到 v2 行标记的映射。
+UNCERTAIN_FLAG_MAP = {
+    'digit_conflict': 'digit_conflict',
+    'unit_conflict': 'unit_conflict',
+    'high_confidence_diff': 'high_confidence_diff',
+    'suspicious_candidate': 'suspicious_candidate',
+    'unreliable_alignment': 'unmatched',
+    'unmatched': 'unmatched',
+}
+UNCERTAIN_FLAG_SET = frozenset(UNCERTAIN_FLAG_MAP.values())
 
 #: 质量报告内存缓存上限（最近若干本）；结果只用于重复打开同一版本，不参与任务轮询。
 CACHE_LIMIT = 4
@@ -185,6 +223,104 @@ def _block_index(blocks):
     return {item['id']: item for item in blocks if isinstance(item, dict) and isinstance(item.get('id'), str)}
 
 
+def _boxes_overlap(first, second):
+    if first is None or second is None:
+        return False
+    if all(abs(a - b) <= 1.0 for a, b in zip(first, second)):
+        return True
+    width = min(first[2], second[2]) - max(first[0], second[0])
+    height = min(first[3], second[3]) - max(first[1], second[1])
+    if width <= 0 or height <= 0:
+        return False
+    a = (first[2] - first[0]) * (first[3] - first[1])
+    b = (second[2] - second[0]) * (second[3] - second[1])
+    return width * height >= .5 * min(a, b)
+
+
+def _compact_line(raw):
+    """只保留定位所需的行摘要；丢弃稠密字符框、完整原文与候选文字。"""
+    if not isinstance(raw, dict):
+        return None
+    ident = raw.get('id')
+    if not isinstance(ident, str) or not ident:
+        return None
+    flags = []
+    raw_flags = raw.get('flags')
+    if isinstance(raw_flags, list):
+        for flag in raw_flags:
+            if isinstance(flag, str) and flag and len(flag) <= 64 and flag not in flags:
+                flags.append(flag)
+    low = []
+    raw_chars = raw.get('characters')
+    if not isinstance(raw_chars, list) and isinstance(raw.get('low_characters'), list):
+        raw_chars = raw['low_characters']
+    if isinstance(raw_chars, list):
+        for ch in raw_chars:
+            if not isinstance(ch, dict):
+                continue
+            index = _int(ch.get('index'), 0, 10**6)
+            confidence = _number(ch.get('confidence'))
+            if index is None or confidence is None or confidence >= document.CHARACTER_THRESHOLD:
+                continue
+            text = ch.get('text')
+            if isinstance(text, str) and not text.strip():
+                continue
+            low.append({'index': index, 'confidence': round(confidence, 3),
+                        'box': _box(ch.get('box'))})
+    if low:
+        seen = set()
+        unique = []
+        for item in sorted(low, key=lambda item: item['index']):
+            if item['index'] in seen:
+                continue
+            seen.add(item['index'])
+            unique.append(item)
+        low = unique
+    confidence = _number(raw.get('confidence'))
+    confidence = round(confidence, 3) if confidence is not None and 0 <= confidence <= 1 else None
+    block_id = raw.get('block_id') if isinstance(raw.get('block_id'), str) else None
+    engine = raw.get('engine') if isinstance(raw.get('engine'), str) else None
+    return {
+        'id': ident,
+        'box': _box(raw.get('box')),
+        'block_id': block_id,
+        'flags': flags,
+        'confidence': confidence,
+        'engine': engine,
+        'low_characters': low,
+        'has_candidate': bool(raw.get('candidate')) or raw.get('has_candidate') is True,
+    }
+
+
+class _PageSummary(dict):
+    """Compact internal representation. No OCR text or dense character arrays in lines."""
+
+
+def _normalize_page(data):
+    """兼容旧任务的 blocks 列表与 v2 页面快照，并在此处完成行摘要压缩。"""
+    if isinstance(data, _PageSummary):
+        return data
+    if isinstance(data, list):
+        return _PageSummary(blocks=data, lines=None)
+    if not isinstance(data, dict):
+        return None
+    blocks = data.get('blocks')
+    if not isinstance(blocks, list):
+        return None
+    lines = None
+    raw_lines = data.get('lines')
+    if isinstance(raw_lines, list):
+        lines = []
+        for position, raw in enumerate(raw_lines, 1):
+            if not isinstance(raw, dict) or not raw.get('flags'):
+                continue
+            summary = _compact_line(raw)
+            if summary is not None:
+                summary['order'] = position
+                lines.append(summary)
+    return _PageSummary(blocks=blocks, lines=lines)
+
+
 class _Collector:
     """按稳定键去重：同一页同一来源的同类问题只生成一项，原因合并展示。"""
 
@@ -193,7 +329,8 @@ class _Collector:
         self.notices = []
         self._notices = set()
 
-    def add(self, key, *, page, category, severity, title, reason, source, block_id=None, evidence=None):
+    def add(self, key, *, page, category, severity, title, reason, source, block_id=None, evidence=None,
+            line_id=None, line_index=None, line_box=None):
         entry = self.entries.get(key)
         if entry is None:
             entry = dict(key=key, page=page, block_id=block_id, category=category, severity=severity,
@@ -213,6 +350,10 @@ class _Collector:
             for name, value in evidence.items():
                 if value is not None and name not in entry['evidence']:
                     entry['evidence'][name] = value
+        if line_id:
+            entry['line_id'] = line_id
+            entry['line_index'] = line_index
+            entry['line_box'] = line_box
         return entry
 
     def notice(self, message):
@@ -229,7 +370,12 @@ class _Context:
         self.total = total
         self.report = report
         self.draft = draft
-        self.semantic = semantic if isinstance(semantic, dict) else {}
+        self.semantic = {}
+        if isinstance(semantic, dict):
+            for page, value in semantic.items():
+                normalized = _normalize_page(value)
+                if normalized is not None:
+                    self.semantic[page] = normalized
         self.missing = sorted({p for p in missing if type(p) is int and 1 <= p <= total})
         self.missing_set = set(self.missing)
         self.col = _Collector()
@@ -240,6 +386,21 @@ class _Context:
         reviewed = draft.get('reviewed_pages') if isinstance(draft.get('reviewed_pages'), list) else []
         self.reviewed = sorted({p for p in reviewed if type(p) is int and 1 <= p <= total})
         self.reviewed_set = set(self.reviewed)
+        raw_reviews = draft.get('line_reviews') if isinstance(draft.get('line_reviews'), dict) else {}
+        self.line_reviews = {}
+        for key, mapping in raw_reviews.items():
+            if isinstance(key, bool) or not isinstance(key, (str, int)):
+                continue
+            try:
+                page_no = int(key)
+            except (TypeError, ValueError):
+                continue
+            if not 1 <= page_no <= total or not isinstance(mapping, dict):
+                continue
+            cleaned = {str(line_id): status for line_id, status in mapping.items()
+                       if isinstance(line_id, str) and status in LINE_REVIEW_STATES}
+            if cleaned:
+                self.line_reviews[str(page_no)] = cleaned
         self.details = report.get('ocr_details') if isinstance(report.get('ocr_details'), list) else None
         self.ocr_summary = report.get('ocr_summary') if isinstance(report.get('ocr_summary'), dict) else None
         self.hybrid = (self.ocr_summary.get('hybrid')
@@ -266,7 +427,29 @@ class _Context:
     # -- 输入访问 ------------------------------------------------------
 
     def original_blocks(self, page):
-        return self.semantic.get(page)
+        page_data = self.semantic.get(page)
+        return page_data.get('blocks') if page_data else None
+
+    def lines(self, page):
+        page_data = self.semantic.get(page)
+        return page_data.get('lines') if page_data else None
+
+    def line_flag_count(self, page, flag, *, ignore_weak=False):
+        return sum(1 for line in (self.lines(page) or [])
+                   if flag in line['flags']
+                   and not (ignore_weak and 'weak_detection' in line['flags']))
+
+    def line_uncertain_count(self, page, *, ignore_weak=False):
+        return sum(1 for line in (self.lines(page) or [])
+                   if any(flag in UNCERTAIN_FLAG_SET for flag in line['flags'])
+                   and not (ignore_weak and 'weak_detection' in line['flags']))
+
+    def line_suspicious_blocks(self, page):
+        return {line['block_id'] for line in (self.lines(page) or [])
+                if 'suspicious' in line['flags'] and line.get('block_id')}
+
+    def line_review_status(self, page, line_id):
+        return self.line_reviews.get(str(page), {}).get(line_id, 'pending')
 
     def current_blocks(self, page):
         changed = _block_list(self.changes.get(str(page)))
@@ -276,10 +459,12 @@ class _Context:
 
     # -- 输出辅助 ------------------------------------------------------
 
-    def add(self, category, page, title, reason, severity, source, *, block_id=None, sub=None, evidence=None):
+    def add(self, category, page, title, reason, severity, source, *, block_id=None, sub=None, evidence=None,
+            line_id=None, line_index=None, line_box=None):
         key = (category, page, block_id, sub)
         return self.col.add(key, page=page, category=category, severity=severity, title=title,
-                            reason=reason, source=source, block_id=block_id, evidence=evidence)
+                            reason=reason, source=source, block_id=block_id, evidence=evidence,
+                            line_id=line_id, line_index=line_index, line_box=line_box)
 
     def add_missing(self, page, reason, severity, source, *, block_id=None, sub=None, evidence=None):
         self.add('missing', page, '疑似正文缺失', reason, severity, source,
@@ -308,6 +493,7 @@ def _check_garbled_blocks(ctx):
     for page in range(1, ctx.total + 1):
         original = _block_index(ctx.original_blocks(page))
         current = _block_index(ctx.current_blocks(page))
+        line_covered = ctx.line_suspicious_blocks(page)
         if not original and not current:
             continue
         ordered = list(current) + [bid for bid in original if bid not in current]
@@ -316,6 +502,9 @@ def _check_garbled_blocks(ctx):
             old_bad = _bad_chars(_text(old)) if old else []
             new_bad = _bad_chars(_text(now)) if now else []
             if not old_bad and not new_bad:
+                continue
+            # v2 行级证据已按行列出原始异常字符，避免同一页码/块重复告警。
+            if old_bad and bid in line_covered:
                 continue
             if old_bad and now is None:
                 reason = '原始识别结果包含替换字符、私用区字符或控制字符；该块已从当前草稿移除，请确认对应内容已正确处理或排除。'
@@ -332,9 +521,77 @@ def _check_garbled_blocks(ctx):
             ctx.garbled_pages.add(page)
 
 
-def _handle_uncertain(ctx, page, kind, count, evidence=None):
+def _line_flag_reason(flag, line, low_chars):
+    if flag == 'low_confidence':
+        confidence = line.get('confidence')
+        if confidence is not None:
+            return (f'识别行置信度为 {confidence:.2f}，低于 {ocr.LOW_CONFIDENCE:.2f}，'
+                    '请对照原页核对文字。')
+        return '识别行置信度偏低，请对照原页核对文字。'
+    if flag == 'low_character':
+        if low_chars:
+            return (f'识别行有 {len(low_chars)} 个字符置信度低于 {document.CHARACTER_THRESHOLD:.2f}，'
+                    '请对照原页逐字核对。')
+        return '识别行存在低置信度字符，请对照原页逐字核对。'
+    reasons = {
+        'suspicious': '识别行含异常字符（如替换字符、私用区字符、控制字符或方框），请对照原页核对文字。',
+        'digit_conflict': '专用模型与基础 OCR 在数字、单位或运算符上不一致，已保留基础结果；请重点核对。',
+        'unit_conflict': '专用模型与基础 OCR 在单位上不一致，已保留基础结果；请重点核对。',
+        'high_confidence_diff': '专用模型改动了高可信行，已保守保留基础 OCR 文字；请对照原页核对。',
+        'suspicious_candidate': '专用模型候选文字引入了异常字符，已保留基础结果；请对照原页核对。',
+        'unmatched': '专用模型结果无法与原页行框可靠对齐，已保留基础结果；请对照原页核对。',
+        'auto_corrected': '识别文字经过自动校正，请对照原页确认校正结果。',
+        'weak_detection': '本行检测依据较弱或未能可靠归属文字块，请对照原页确认文字与位置。',
+    }
+    return reasons.get(flag, '识别行存在待复核标记，请对照原页核对。')
+
+
+def _check_lines(ctx):
+    """按行接入 v2 语义页的可定位疑点，每个疑点行单独成项。"""
+    for page in range(1, ctx.total + 1):
+        for line in ctx.lines(page) or []:
+            flags = list(line.get('flags') or [])
+            if not flags:
+                continue
+            known = [flag for flag in flags if flag in LINE_FLAG_INFO]
+            low_chars = line.get('low_characters') or []
+            if known:
+                ordered = [flag for flag in LINE_FLAG_PRIORITY if flag in known]
+                primary = ordered[0]
+                category = 'garbled' if any(
+                    LINE_FLAG_INFO[flag][0] == 'garbled' for flag in ordered) else 'confidence'
+                severity = max((LINE_FLAG_INFO[flag][1] for flag in ordered),
+                               key=lambda level: SEVERITY_RANK[level])
+                title = LINE_FLAG_INFO[primary][2]
+                reason = ''.join(_sentence(_line_flag_reason(flag, line, low_chars)) for flag in ordered)
+            else:
+                category, severity = 'confidence', 'low'
+                title = '识别行带有待复核标记'
+                reason = '本行带有未识别的复核标记，请对照原页核对。'
+            evidence = {
+                'flags': flags,
+                'low_characters': low_chars,
+                'low_character_indices': [ch['index'] for ch in low_chars],
+                'low_character_count': len(low_chars),
+                'character_threshold': document.CHARACTER_THRESHOLD,
+                'has_candidate': bool(line.get('has_candidate')),
+            }
+            if line.get('confidence') is not None:
+                evidence['confidence'] = line['confidence']
+            if line.get('engine'):
+                evidence['engine'] = line['engine']
+            if line.get('box') is not None:
+                evidence['box'] = line['box']
+            ctx.add(category, page, title, reason, severity, 'line',
+                    block_id=line.get('block_id'), sub=f"line:{line['id']}", evidence=evidence,
+                    line_id=line['id'], line_index=line['order'], line_box=line.get('box'))
+            if category == 'garbled':
+                ctx.garbled_pages.add(page)
+
+
+def _handle_uncertain(ctx, page, kind, count, evidence=None, reason=None):
     title, severity = UNCERTAIN_TITLES[kind]
-    ctx.add('confidence', page, title, UNCERTAIN_REASONS[kind].format(n=count), severity, 'ocr',
+    ctx.add('confidence', page, title, reason or UNCERTAIN_REASONS[kind].format(n=count), severity, 'ocr',
             sub=f'uncertain:{kind}', evidence=evidence)
 
 
@@ -350,39 +607,106 @@ def _handle_event(ctx, ev):
 
     if type(low) is int and low > 0:
         lowest = f'（最低 {min_conf:.2f}）' if min_conf is not None else ''
-        ctx.add('confidence', page, 'OCR 置信度偏低',
-                f'本页有 {low} 行 OCR 识别置信度低于阈值{lowest}，请对照原页核对文字。',
-                'medium', 'ocr', sub='ocr',
-                evidence={'low_confidence': low, 'min_confidence': min_conf, 'engine': ev.get('engine')})
+        line_low = ctx.line_flag_count(page, 'low_confidence', ignore_weak=True)
+        covered = min(low, line_low) if line_low else 0
+        residual = low - covered
+        if residual > 0:
+            if covered:
+                reason = (f'本页有 {low} 行 OCR 识别置信度低于阈值{lowest}，其中 {covered} 行已按识别行列出，'
+                          f'另有 {residual} 行未能定位；请对照原页核对文字。')
+                evidence = {'low_confidence': residual, 'total': low, 'covered_by_lines': covered,
+                            'min_confidence': min_conf, 'engine': ev.get('engine')}
+            else:
+                reason = f'本页有 {low} 行 OCR 识别置信度低于阈值{lowest}，请对照原页核对文字。'
+                evidence = {'low_confidence': low, 'min_confidence': min_conf, 'engine': ev.get('engine')}
+            ctx.add('confidence', page, 'OCR 置信度偏低', reason, 'medium', 'ocr',
+                    sub='ocr', evidence=evidence)
 
-    if type(suspicious) is int and suspicious > 0 and page not in ctx.garbled_pages:
-        text = f'OCR 输出有 {suspicious} 行含异常字符（如替换字符、私用区字符、控制字符或方框）'
-        text += '，混合识别已尝试用专用模型升级，请对照原页复核。' if outcome == 'upgraded' else '，请对照原页核对。'
-        ctx.add_garbled_page(page, text, 'ocr', {'suspicious': suspicious, 'engine': ev.get('engine')})
+    if type(suspicious) is int and suspicious > 0:
+        line_suspicious = ctx.line_flag_count(page, 'suspicious', ignore_weak=True)
+        covered = min(suspicious, line_suspicious) if line_suspicious else 0
+        residual = suspicious - covered
+        if residual > 0:
+            text = f'OCR 输出有 {suspicious} 行含异常字符（如替换字符、私用区字符、控制字符或方框）'
+            if covered:
+                text += (f'，其中 {covered} 行已按识别行列出，另有 {residual} 行未能定位，'
+                         '请对照原页核对。')
+                ctx.add('garbled', page, '检测到乱码或异常字符', text, 'high', 'ocr',
+                        evidence={'suspicious': residual, 'total': suspicious,
+                                  'covered_by_lines': covered, 'engine': ev.get('engine')})
+            elif page not in ctx.garbled_pages:
+                text += ('，混合识别已尝试用专用模型升级，请对照原页复核。'
+                         if outcome == 'upgraded' else '，请对照原页核对。')
+                ctx.add_garbled_page(page, text, 'ocr',
+                                     {'suspicious': suspicious, 'engine': ev.get('engine')})
 
-    # 混合识别保守保留项：按不确定类型汇总，不把 20 条逐项展开成 20 个异常。
-    grouped = {}
-    items = ev.get('uncertain_items') if isinstance(ev.get('uncertain_items'), list) else []
-    for item in items:
+    # 混合识别保守保留项：按不确定类型汇总，完整保留已给出的明细与未展开计数。
+    uncertain_value = ev.get('uncertain')
+    raw_items = ev.get('uncertain_items') if isinstance(ev.get('uncertain_items'), list) else []
+    parsed = []
+    for item in raw_items:
         if not isinstance(item, dict):
             continue
         kind = item.get('kind') if isinstance(item.get('kind'), str) else 'uncertain'
         if kind not in UNCERTAIN_TITLES:
             kind = 'uncertain'
-        grouped.setdefault(kind, []).append({
+        parsed.append({
             'kind': kind,
             'index': _int(item.get('index'), 0, 10**6),
             'box': _box(item.get('box')),
             'confidence': _number(item.get('confidence')),
         })
-    for kind, group in grouped.items():
-        bucket = {'count': len(group), 'items': group[:5]}
+    # 弱检行是额外漏行证据，不抵扣 OCR 事件中的一般低分/不确定汇总。
+    line_list = [line for line in (ctx.lines(page) or [])
+                 if 'weak_detection' not in line['flags']]
+    used_lines = set()
+    residual_items = []
+    matched = 0
+    for item in parsed:
+        match = None
+        flag = UNCERTAIN_FLAG_MAP.get(item['kind'])
+        if flag and item['box'] is not None:
+            for index, line in enumerate(line_list):
+                if index in used_lines or flag not in (line.get('flags') or []):
+                    continue
+                if _boxes_overlap(item['box'], line.get('box')):
+                    match = index
+                    break
+        if match is None:
+            residual_items.append(item)
+        else:
+            used_lines.add(match)
+            matched += 1
+    grouped = {}
+    for item in residual_items:
+        grouped.setdefault(item['kind'], []).append(item)
+    line_uncertain_flags = sum(
+        1 for line in line_list for flag in (line.get('flags') or []) if flag in UNCERTAIN_FLAG_SET)
+    extra_line_flags = max(0, line_uncertain_flags - matched)
+    total = max(uncertain_value, len(parsed)) if type(uncertain_value) is int and uncertain_value > 0 else len(parsed)
+    unlisted = max(0, total - len(parsed) - extra_line_flags)
+    counts = {kind: len(group) for kind, group in grouped.items()}
+    if unlisted:
+        # 被裁掉明细的条目类型未知，只作为未提供明细的不确定项汇总，不猜类型。
+        counts['uncertain'] = counts.get('uncertain', 0) + unlisted
+        grouped.setdefault('uncertain', [])
+    for kind, count in counts.items():
+        bucket = {'count': count, 'items': grouped.get(kind, [])}
+        reason = None
+        if unlisted:
+            bucket['total'] = total
+            bucket['listed'] = len(parsed)
+            if kind == 'uncertain':
+                if count > len(bucket['items']):
+                    bucket['unlisted'] = count - len(bucket['items'])
+                if len(parsed):
+                    reason = (f'混合识别共有 {total} 处不确定项，其中 {len(parsed)} 处有明细，'
+                              f'另有 {unlisted} 处未提供明细；已保留基础结果，请对照原页核对。')
+        if count > len(bucket['items']):
+            bucket['unlisted'] = count - len(bucket['items'])
         if ev.get('specialist'):
             bucket['specialist'] = ev.get('specialist')
-        _handle_uncertain(ctx, page, kind, len(group), bucket)
-    uncertain = ev.get('uncertain')
-    if type(uncertain) is int and uncertain > 0 and not grouped:
-        _handle_uncertain(ctx, page, 'uncertain', uncertain, {'count': uncertain})
+        _handle_uncertain(ctx, page, kind, count, bucket, reason)
 
     if outcome == 'no_specialist':
         ctx.no_specialist_pages.add(page)
@@ -438,18 +762,18 @@ def _check_ocr(ctx):
         summary = ctx.ocr_summary or {}
         for raw in summary.get('low_confidence_pages', []) if isinstance(summary.get('low_confidence_pages'), list) else []:
             page = _int(raw, 1, ctx.total)
-            if page is not None:
+            if page is not None and ctx.line_flag_count(page, 'low_confidence', ignore_weak=True) == 0:
                 ctx.add('confidence', page, 'OCR 置信度偏低',
                         'OCR 摘要记录本页存在低置信度行，请对照原页核对文字。', 'medium', 'ocr',
                         sub='ocr', evidence={'low_confidence': True, 'summary': True})
         for raw in summary.get('suspicious_pages', []) if isinstance(summary.get('suspicious_pages'), list) else []:
             page = _int(raw, 1, ctx.total)
-            if page is not None:
+            if page is not None and ctx.line_flag_count(page, 'suspicious', ignore_weak=True) == 0:
                 ctx.add_garbled_page(page, 'OCR 摘要记录本页存在含异常字符的识别行，请对照原页核对。', 'ocr',
                                      {'suspicious': True, 'summary': True})
         for raw in summary.get('uncertain_pages', []) if isinstance(summary.get('uncertain_pages'), list) else []:
             page = _int(raw, 1, ctx.total)
-            if page is not None:
+            if page is not None and ctx.line_uncertain_count(page, ignore_weak=True) == 0:
                 _handle_uncertain(ctx, page, 'uncertain', 1, {'summary': True})
         for raw in summary.get('fallback_pages', []) if isinstance(summary.get('fallback_pages'), list) else []:
             page = _int(raw, 1, ctx.total)
@@ -699,20 +1023,38 @@ def _low_confidence_item(ctx, page, block, kind, role):
                 'medium', 'semantic', block_id=bid, evidence={'confidence': round(confidence, 3)})
 
 
+def _table_has_structure(block):
+    return isinstance(block, dict) and isinstance(block.get('rows'), list) and bool(block['rows'])
+
+
 def _check_visual(ctx):
     """语义页中的区域置信度、未保留结构的表格，以及旧任务的区域证据。"""
     for page in range(1, ctx.total + 1):
         original = ctx.original_blocks(page)
         if original is None:
             continue
+        current = _block_index(ctx.current_blocks(page))
         for block in original:
             kind = block.get('kind')
             bid = block.get('id')
             _low_confidence_item(ctx, page, block, kind, _margin_role(block))
             if kind == 'table' and not block.get('rows'):
-                ctx.add('table', page, '表格未保留单元格结构',
-                        '原始识别未保留表格的单元格结构，本页表格将以图片保留，无法逐格校对文字；如需可选文字请对照原页。',
-                        'low', 'semantic', block_id=bid, evidence={'format': 'image'})
+                now = current.get(bid) if bid else None
+                structured = _table_has_structure(now)
+                if structured:
+                    title = '原始识别未保留表格结构'
+                    reason = ('原始识别未保留表格的单元格结构；当前校订稿已生成表格结构，'
+                              '可直接逐格编辑并核对单元格内容。')
+                elif now is None or now.get('excluded'):
+                    title = '表格未保留单元格结构'
+                    reason = ('原始识别未保留表格的单元格结构；当前校订稿已移除或排除该表格，'
+                              '如需保留可编辑表格，请恢复后点击“编辑表格”生成表格结构。')
+                else:
+                    title = '表格未保留单元格结构'
+                    reason = ('原始识别未保留表格的单元格结构，本页表格将以图片保留；'
+                              '如需逐格校对，请点击“编辑表格”生成表格结构。')
+                ctx.add('table', page, title, reason, 'low', 'semantic', block_id=bid,
+                        evidence={'format': 'image', 'draft_structured': structured})
     if ctx.epub_regions is None:
         return
     for region in ctx.epub_regions:
@@ -724,9 +1066,20 @@ def _check_visual(ctx):
         kind = region.get('kind') if isinstance(region.get('kind'), str) else ''
         confidence = _number(region.get('confidence'))
         if kind == 'table' and region.get('format') == 'image':
-            ctx.add('table', page, '表格未保留单元格结构',
-                    '转换报告显示本页表格以图片保留，未保留单元格结构，无法逐格校对文字；请对照原页核对。',
-                    'low', 'report', evidence={'format': 'image', 'confidence': confidence})
+            structured = any(
+                _table_has_structure(block) for block in (ctx.current_blocks(page) or [])
+                if isinstance(block, dict) and block.get('kind') == 'table' and not block.get('excluded'))
+            if structured:
+                title = '原始识别未保留表格结构'
+                reason = ('转换报告显示本页表格原始以图片保留；当前校订稿已生成表格结构，'
+                          '可直接逐格编辑并核对单元格内容。')
+            else:
+                title = '表格未保留单元格结构'
+                reason = ('转换报告显示本页表格以图片保留，未保留单元格结构；'
+                          '如需逐格校对，请点击“编辑表格”生成表格结构。')
+            ctx.add('table', page, title, reason, 'low', 'report',
+                    evidence={'format': 'image', 'confidence': confidence,
+                              'draft_structured': structured})
         if kind in VISUAL and confidence is not None and confidence < REGION_LOW_CONFIDENCE:
             label = VISUAL_NAMES[kind]
             ctx.add(kind, page, f'{label}区域置信度偏低',
@@ -942,14 +1295,15 @@ def _summarize(ctx):
     def sort_key(entry):
         _, page, block_id, sub = entry['key']
         return (page, category_rank[entry['category']],
-                -1 if block_id is None else rank.get((page, block_id), 10**6), str(sub or ''))
+                -1 if block_id is None else rank.get((page, block_id), 10**6),
+                entry.get('line_index') or 0, str(sub or ''))
 
     per_page_category = Counter()
     items = []
     for entry in sorted(ctx.col.entries.values(), key=sort_key):
         key = (entry['page'], entry['category'])
         per_page_category[key] += 1
-        items.append({
+        item = {
             'id': f"q{entry['page']:04d}-{entry['category']}-{per_page_category[key]}",
             'page': entry['page'],
             'block_id': entry['block_id'],
@@ -962,7 +1316,15 @@ def _summarize(ctx):
             'reason': ''.join(entry['reasons']),
             'source': '+'.join(entry['sources']),
             'evidence': entry['evidence'],
-        })
+        }
+        if entry.get('line_id'):
+            item['line_id'] = entry['line_id']
+            item['review_status'] = ctx.line_review_status(entry['page'], entry['line_id'])
+            if entry.get('line_index') is not None:
+                item['line_index'] = entry['line_index']
+            if 'box' not in item['evidence']:
+                item['evidence']['box'] = entry.get('line_box')
+        items.append(item)
 
     all_pages = set(range(1, ctx.total + 1))
     item_pages = {item['page'] for item in items}
@@ -1016,7 +1378,9 @@ def build_report(total, report, draft, semantic, missing_semantic):
         ctx.unknown('semantic',
                     f'缺少或无法读取 {len(ctx.missing)} 页语义页数据，无法检查这些页的文字块、重复、阅读顺序、空块与表格结构；打开对应页或本地重排后可补全。',
                     pages=ctx.missing)
-    # 顺序有意义：块级乱码先建立页码集合，后续页级乱码提示据此避免重复。
+    # 顺序有意义：行级与块级乱码先生成，后续页级乱码提示据此避免重复；
+    # 旧任务没有 lines 时保持原有页级聚合。
+    _check_lines(ctx)
     _check_garbled_blocks(ctx)
     _check_ocr(ctx)
     _check_coverage(ctx)
@@ -1037,6 +1401,16 @@ def build_report(total, report, draft, semantic, missing_semantic):
 def render_markdown(data: dict) -> str:
     summary = data.get('summary', {})
     title = data.get('title') or '未命名书籍'
+    items = data.get('items', [])
+    line_items = [item for item in items if item.get('line_id')]
+    line_review_note = []
+    if line_items:
+        pending = sum(1 for item in line_items if (item.get('review_status') or 'pending') == 'pending')
+        handled = len(line_items) - pending
+        line_review_note = [
+            f"- 识别行异常：{len(line_items)} 行（待复核 {pending} 行，已处理 {handled} 行）；"
+            "整页已核对与行级处理分别统计",
+        ]
     lines = [
         f'# 《{title}》全书质量报告',
         '',
@@ -1046,6 +1420,7 @@ def render_markdown(data: dict) -> str:
         f"- 异常：{summary.get('items', 0)} 项，涉及 {summary.get('anomaly_pages', 0)} 页",
         f"- 已核对：{summary.get('reviewed_pages', 0)} 页，其中 {summary.get('reviewed_anomaly_pages', 0)} 页仍有异常记录",
         f"- 未发现异常：{summary.get('clean_pages', 0)} 页（已核对 {summary.get('clean_reviewed_pages', 0)} 页，未核对 {summary.get('clean_unreviewed_pages', 0)} 页）",
+        *line_review_note,
         '',
         '## 类型统计',
         '',
@@ -1077,7 +1452,6 @@ def render_markdown(data: dict) -> str:
     if notices:
         lines += ['', '## 全书提示', '']
         lines += [f'- {note}' for note in notices]
-    items = data.get('items', [])
     reviewed = set(data.get('reviewed_pages', []))
     lines += ['', '## 异常明细', '']
     if not items:
@@ -1094,8 +1468,29 @@ def render_markdown(data: dict) -> str:
             block = f"，块 `{item['block_id']}`"
         else:
             block = ''
-        lines.append(f"- **{item['severity_label']} · {item['category_label']}**：{item['title']}{block}")
+        line_part = ''
+        if item.get('line_id'):
+            status = item.get('review_status')
+            if status not in LINE_REVIEW_LABELS:
+                status = 'pending'
+            line_part = f"，识别行 `{item['line_id']}`（{LINE_REVIEW_LABELS[status]}）"
+        lines.append(
+            f"- **{item['severity_label']} · {item['category_label']}**：{item['title']}{block}{line_part}")
         lines.append(f"  - {item['reason']}")
+        if item.get('line_id'):
+            evidence = item.get('evidence') if isinstance(item.get('evidence'), dict) else {}
+            extra = []
+            flags = evidence.get('flags')
+            if isinstance(flags, list) and flags:
+                extra.append('标记：' + '、'.join(str(flag) for flag in flags))
+            positions = evidence.get('low_character_indices')
+            if isinstance(positions, list) and positions:
+                shown = '、'.join(str(position) for position in positions[:30])
+                extra.append('低分字符序号：' + shown + (' 等' if len(positions) > 30 else ''))
+            elif evidence.get('low_character_count'):
+                extra.append(f"低分字符：{evidence['low_character_count']} 个")
+            if extra:
+                lines.append('  - ' + '；'.join(extra))
     lines.append('')
     return '\n'.join(lines)
 
@@ -1136,6 +1531,9 @@ def mount_quality(app, root, jobs, store, read_json):
     """挂载质量报告接口。``root`` 为校订前缀（/api/jobs/{ident}/proof）。"""
     cache: OrderedDict = OrderedDict()
     cache_lock = threading.Lock()
+    # Only retain one book's compact evidence across draft revisions. The cache
+    # is scoped to the local workbench, and never contains candidate text.
+    recent = None
 
     def signature(state):
         return (
@@ -1153,23 +1551,27 @@ def mount_quality(app, root, jobs, store, read_json):
             except (OSError, ValueError):
                 missing.append(page)
                 continue
-            blocks = data.get('blocks') if isinstance(data, dict) else None
-            if isinstance(blocks, list):
-                semantic[page] = blocks
+            page_data = _normalize_page(data)
+            if page_data is not None:
+                # 读取时即压缩行摘要，整书质量检查不常驻字符框等稠密证据。
+                semantic[page] = page_data
             else:
                 missing.append(page)
         return semantic, missing
 
     def get_report(ident: str):
+        nonlocal recent
         with jobs.lock:
             state = store(ident)
         # 目录扫描与统计在锁外进行，避免阻塞后台任务状态更新。
         sig = signature(state)
+        source_key = (ident, state.total, sig[:2])
         with cache_lock:
             cached = cache.get(ident)
             if cached is not None and cached[0] == sig:
                 cache.move_to_end(ident)
                 return cached[1]
+            evidence = recent[1] if recent and recent[0] == source_key else None
         try:
             report = json.loads((state.output / 'report.json').read_bytes())
         except (OSError, ValueError):
@@ -1182,7 +1584,11 @@ def mount_quality(app, root, jobs, store, read_json):
             raise HTTPException(422, '无法读取校订稿或转换报告，无法进行质量检查') from None
         if not isinstance(draft, dict):
             raise HTTPException(422, '校订稿格式异常，无法进行质量检查')
-        semantic, missing = load_semantic(state)
+        if evidence is None:
+            evidence = load_semantic(state)
+            with cache_lock:
+                recent = (source_key, evidence)
+        semantic, missing = evidence
         result = build_report(state.total, report, draft, semantic, missing)
         with cache_lock:
             cache[ident] = (sig, result)

@@ -423,6 +423,10 @@ def _snapshot(state, spec, draft):
             continue
         try:
             original = json.loads(path.read_bytes())
+            # Text replacement only touches blocks. Never retain a whole book's
+            # character positions in the preview or pass them to the regex worker.
+            if isinstance(original, dict):
+                original.pop('lines', None)
             blocks = copy.deepcopy(draft['changes'].get(str(page), original['blocks']))
             _protect_corrections(blocks, original)
             margins = {b['id']: b['margin'] for b in original['blocks'] if 'margin' in b}
@@ -547,6 +551,12 @@ def apply(ident, body, jobs, store):
                 current['changes'][str(page)] = blocks
         current['reviewed_pages'] = sorted(
             n for n in current['reviewed_pages'] if n not in prepared)
+        # 批量改动的页可能改变行文本或块结构，相关行级复核标记作废，待重新核对。
+        reviews = current.get('line_reviews')
+        reviews = reviews if isinstance(reviews, dict) else {}
+        for page in changed_pages:
+            reviews.pop(str(page), None)
+        current['line_reviews'] = reviews
         public = fresh.commit(current, reason='批量校订')
     return public | {'batch': {
         'pages': changed_pages, 'items': len(selected), 'type': spec['type'],

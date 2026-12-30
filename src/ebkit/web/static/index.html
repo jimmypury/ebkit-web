@@ -6,6 +6,7 @@
   <meta name="theme-color" content="#fafaf6">
   <title>电子书转换 · ebkit</title>
   <link rel="stylesheet" href="/static/app.css">
+  <script defer src="/static/job-selection.js"></script>
   <script defer src="/static/app.js"></script>
 </head>
 <body>
@@ -43,16 +44,14 @@
       <h1>电子书转换</h1>
       <span id="layout-mode" class="status" hidden></span>
     </div>
-    <p class="intro">自动生成可复制的文字层和可跳转的书签，同时导出 PDF 和 EPUB。</p>
     <p id="model-notice" hidden></p>
     <input id="files" type="file" accept=".pdf,.zip,application/pdf,application/zip" multiple hidden>
-    <button type="button" id="drop" aria-labelledby="choose" aria-describedby="format hint">
+    <button type="button" id="drop" aria-labelledby="choose" aria-describedby="format">
       <span class="drop-copy">
         <strong id="drop-title">拖放文件到这里</strong>
-        <span id="format">支持 PDF 或图片 ZIP，单个文件不超过 512 MiB</span>
+        <span id="format">PDF 或图片 ZIP · 可多选 · 每个文件 ≤ 512 MiB</span>
         <span class="choose-line">
           <span class="btn primary" id="choose"><svg class="icon" aria-hidden="true"><use href="#icon-upload"/></svg>选择文件</span>
-          <span id="hint">可多选，每个文件一本书，依次自动转换</span>
         </span>
       </span>
       <img src="/static/books.svg" alt="" draggable="false" width="500" height="300">
@@ -61,6 +60,7 @@
       <div class="bar tasks-head">
         <h2 id="tasks-title">转换任务 <span id="count" hidden></span></h2>
         <div class="tools">
+          <label class="select-jobs" title="全选当前筛选结果"><input type="checkbox" id="select-all" aria-controls="jobs" disabled>全选</label>
           <label class="select-wrap">
             <select id="filter" aria-label="按任务状态筛选">
               <option value="all">全部状态</option>
@@ -75,7 +75,25 @@
         </div>
       </div>
       <p id="jobs-error" class="error" role="alert" hidden></p>
-      <div class="panel">
+      <div class="panel" id="job-panel">
+        <div id="bulk-bar" hidden>
+          <div class="tools bulk-selection">
+            <strong id="selected-count" role="status"></strong>
+            <button type="button" class="btn plain" id="clear-selection">取消选择</button>
+          </div>
+          <div class="tools bulk-actions" role="group" aria-label="批量管理">
+            <button type="button" class="btn primary" data-bulk="download"><svg class="icon" aria-hidden="true"><use href="#icon-download"/></svg><span>打包下载</span></button>
+            <button type="button" class="btn" data-bulk="retry"><span>继续转换</span></button>
+            <button type="button" class="btn" data-bulk="cancel"><span>取消任务</span></button>
+            <button type="button" class="btn" data-bulk="reflow"><span>本地重排</span></button>
+            <button type="button" class="btn" data-bulk="incremental"><span>增量转换</span></button>
+            <button type="button" class="btn bulk-remove" data-bulk="delete"><svg class="icon" aria-hidden="true"><use href="#icon-trash"/></svg><span>删除</span></button>
+          </div>
+        </div>
+        <div id="bulk-feedback" hidden>
+          <div class="bar"><span id="bulk-status" role="status"></span><button type="button" id="dismiss-bulk" class="btn plain square" aria-label="关闭批量操作结果"><svg class="icon" aria-hidden="true"><use href="#icon-close"/></svg></button></div>
+          <ul id="bulk-issues"></ul>
+        </div>
         <div id="empty">
           <svg width="82" height="62" viewBox="0 0 82 62" fill="none" aria-hidden="true">
             <g stroke="#699187" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.8">
@@ -86,13 +104,42 @@
               <path d="M7 51h67m-62 5h47"/><path d="m58 6 1 6m2-5-5 4M6 30v5m-2.5-2.5h5" stroke="#d59652"/>
             </g>
           </svg>
-          <strong>正在加载任务…</strong><p></p>
+          <strong>正在加载任务…</strong>
         </div>
         <ul id="jobs" aria-label="转换任务列表"></ul>
       </div>
       <div class="visually-hidden" id="updates" role="status"></div>
     </section>
   </main>
+  <dialog id="bulk-dialog" aria-labelledby="bulk-title" aria-describedby="bulk-description bulk-policy">
+    <form id="bulk-form">
+      <div class="bar dialog-head">
+        <h2 id="bulk-title"></h2>
+        <button class="btn square plain" id="bulk-close" type="button" aria-label="关闭批量管理"><svg class="icon" aria-hidden="true"><use href="#icon-close"/></svg></button>
+      </div>
+      <div class="dialog-content">
+        <p id="bulk-description"></p>
+        <ul id="bulk-names" aria-label="待操作的任务"></ul>
+        <label id="bulk-format-field" class="bar" hidden>下载内容
+          <select id="bulk-format">
+            <option value="all">全部转换成品</option>
+            <option value="pdf">PDF</option>
+            <option value="epub">EPUB</option>
+            <option value="report">识别报告</option>
+            <option value="formulas">公式包</option>
+          </select>
+        </label>
+        <label id="bulk-pages-field" hidden>各书重新识别的页码
+          <input id="bulk-pages" type="text" placeholder="例如 2, 5-8，留空自动复用" maxlength="16000" autocomplete="off">
+        </label>
+        <p id="bulk-policy" class="caution" hidden></p>
+      </div>
+      <div class="dialog-foot tools">
+        <button type="button" class="btn" id="bulk-back" autofocus>返回</button>
+        <button type="submit" class="btn primary" id="bulk-confirm">确认</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="settings" aria-labelledby="settings-title">
     <form id="settings-form" autocomplete="off" method="dialog">
       <div class="bar dialog-head">
@@ -112,12 +159,12 @@
           <div id="ocr-remote" hidden></div>
           <label id="fallback-option"><input type="checkbox" id="ocr-fallback">识别失败时改用本机 RapidOCR</label>
           <div id="resident-option" hidden>
-            <label><input type="checkbox" id="ocr-resident" aria-describedby="resident-hint">内存充足时，在本书内复用专用模型</label>
+            <label><input type="checkbox" id="ocr-resident" aria-describedby="resident-hint">内存充足时复用本书的 OCR 模型</label>
             <p class="model-info" id="resident-hint"></p>
           </div>
           <div class="tools probe">
             <button type="button" class="btn" id="test-ocr" aria-describedby="test-note">测试 OCR</button>
-            <span id="test-note" class="model-info">只测试合成图片。保存后才会用于新任务。</span>
+            <span id="test-note" class="model-info">使用合成图片测试</span>
           </div>
           <p id="ocr-result" class="test-result" role="status"></p>
           <details id="ocr-install">
@@ -129,19 +176,17 @@
           <div class="bar">
             <h3 id="layout-title">本地版面引擎</h3>
             <div class="select-wrap">
-              <select id="layout-engine" name="engine" aria-labelledby="layout-title" aria-describedby="layout-info layout-priority layout-installed"></select>
+              <select id="layout-engine" name="engine" aria-labelledby="layout-title" aria-describedby="layout-installed"></select>
               <svg class="icon" aria-hidden="true"><use href="#icon-down"/></svg>
             </div>
           </div>
-          <p class="model-info" id="layout-info">在本机 CPU 上识别正文、插图和表格，辅助 EPUB 段落重排。版面分析不会上传书页。</p>
-          <p class="model-info" id="layout-priority">自动模式优先使用 PP-DocLayoutV3，其次为 DocLayout-YOLO，均不可用时使用本地规则。</p>
           <p class="model-info" id="layout-installed"></p>
           <code id="layout-install" hidden>ebkit-layout install pp-doclayout-v3</code>
         </fieldset>
         <p id="local-mode"></p>
         <p class="caution" id="legacy-notice">识图和决策可独立启用。启用后会向对应的远程服务发送书籍内容，转换和测试都可能产生费用。</p>
         <div id="models"></div>
-        <p class="privacy">手动填写的 API Key 会<strong>以明文保存在服务端的私有文件中</strong>，页面不会回显或在浏览器中保存。留空可保留现有密钥，更改 API URL 后需重新填写。</p>
+        <p class="privacy">API Key <strong>以明文保存在服务端</strong>，浏览器不保存。留空保留原密钥，更换地址后需重填。</p>
       </div>
       <div class="dialog-foot">
         <p id="settings-error" role="alert" class="error" hidden></p>
@@ -175,7 +220,7 @@
       <div id="resume-range">
         <label for="resume-pages">指定重新 OCR 的页码 <span id="resume-page-count"></span></label>
         <input id="resume-pages" type="text" maxlength="16000" placeholder="例如 2, 5-8，留空自动复用" aria-describedby="resume-help">
-        <p class="model-info" id="resume-help">按 PDF 物理页码或 ZIP 中的图片顺序填写。指定页会重新识别，原生可见文字仍保留。</p>
+        <p class="model-info" id="resume-help">按 PDF 物理页码或 ZIP 图片顺序填写，保留原生可见文字。</p>
       </div>
       <p id="resume-policy"></p>
       <div class="tools"><button type="button" class="btn" id="resume-cancel" autofocus>取消</button>

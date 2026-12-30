@@ -6,6 +6,7 @@
   const $ = selector => document.querySelector(selector);
   const base = `/api/jobs/${encodeURIComponent(decodeURIComponent(location.pathname.split("/")[2]))}/proof`;
   const tools = () => window.proofTools || null;
+  const listSize = 100;
   const state = {
     report: null,
     selectedId: null,
@@ -16,6 +17,23 @@
     token: 0,
   };
   let dialog, dom = {};
+  const lineStatusLabels = {
+    pending: "待复核",
+    confirmed: "已确认",
+    corrected: "已修正",
+    ignored: "已忽略",
+  };
+  const lineStatuses = new Set(Object.keys(lineStatusLabels));
+
+  function lineReviewStatus(item) {
+    if (!item?.line_id) return null;
+    return lineStatuses.has(item.review_status) ? item.review_status : "pending";
+  }
+
+  function isHandled(item, reviewed) {
+    if (item.line_id) return lineReviewStatus(item) !== "pending";
+    return reviewed.has(item.page);
+  }
 
   const el = (tag, className = "", text = "") => {
     const node = document.createElement(tag);
@@ -55,6 +73,7 @@
         <label class="check quality-only-unreviewed"><input type="checkbox" id="quality-unreviewed">只看未核对</label>
         <button type="button" class="btn plain quality-clear" id="quality-clear">重置筛选</button>
         <span id="quality-count" class="quality-count" role="status" aria-live="polite"></span>
+        <select id="quality-window" aria-label="跳转到问题范围" hidden></select>
       </div>
       <div class="quality-body">
         <ul id="quality-list" class="quality-list" aria-label="质量异常列表"></ul>
@@ -71,7 +90,6 @@
           <a class="btn" id="quality-download-json" href="#" aria-label="下载 JSON 格式质量报告">下载 JSON 报告</a>
           <a class="btn" id="quality-download-md" href="#" aria-label="下载文字格式质量报告">下载文字报告</a>
         </div>
-        <p class="hint quality-note">质量检查只读取本机任务数据，不调用模型或外部服务。保存或恢复校订稿后会按新版本重新获取；已核对页仍保留原始识别风险记录。</p>
         <p id="quality-announce" class="visually-hidden" role="status" aria-live="polite"></p>
       </div>`;
     document.body.append(dialog);
@@ -89,6 +107,7 @@
       unreviewed: $("#quality-unreviewed"),
       clear: $("#quality-clear"),
       count: $("#quality-count"),
+      window: $("#quality-window"),
       list: $("#quality-list"),
       empty: $("#quality-empty"),
       prev: $("#quality-prev"),
@@ -105,6 +124,10 @@
     dom.category.addEventListener("change", () => renderList({ reset: true }));
     dom.risk.addEventListener("change", () => renderList({ reset: true }));
     dom.unreviewed.addEventListener("change", () => renderList({ reset: true }));
+    dom.window.onchange = () => {
+      state.selectedId = filteredItems()[Number(dom.window.value)]?.id;
+      renderList({ focus: true });
+    };
     dom.clear.addEventListener("click", () => {
       dom.category.value = "";
       dom.risk.value = "";
@@ -136,18 +159,17 @@
     dom.list.addEventListener("keydown", event => {
       const item = event.target.closest(".quality-item");
       if (!item || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
-      const buttons = [...dom.list.querySelectorAll(".quality-item")];
-      const index = buttons.indexOf(item);
+      const items = filteredItems();
+      const index = items.findIndex(row => row.id === item.dataset.id);
       let target = -1;
-      if (event.key === "ArrowDown") target = Math.min(buttons.length - 1, index + 1);
+      if (event.key === "ArrowDown") target = Math.min(items.length - 1, index + 1);
       else if (event.key === "ArrowUp") target = Math.max(0, index - 1);
       else if (event.key === "Home") target = 0;
-      else if (event.key === "End") target = buttons.length - 1;
+      else if (event.key === "End") target = items.length - 1;
       if (target < 0 || target === index) return;
       event.preventDefault();
-      const row = buttons[target].closest(".quality-row");
-      selectItem(row.dataset.id, { focus: true, announce: true });
-      row.scrollIntoView({ block: "nearest", inline: "nearest" });
+      selectItem(items[target].id, { focus: true, announce: true });
+      dom.list.querySelector('[aria-current="true"]')?.closest('.quality-row')?.scrollIntoView({block: 'nearest'});
     });
     dialog.addEventListener("close", () => {
       setUrlQuality(false);
@@ -186,7 +208,7 @@
     return report.items.filter(item =>
       (!category || item.category === category) &&
       (!risk || item.severity === risk) &&
-      (!onlyUnreviewed || !reviewed.has(item.page)));
+      (!onlyUnreviewed || !isHandled(item, reviewed)));
   }
 
   function selectedItem(items = filteredItems()) {
@@ -195,6 +217,12 @@
 
   function blockLabel(item) {
     return item?.block_index != null ? `第 ${item.block_index} 块` : (item?.block_id ? "对应块" : "");
+  }
+
+  function lineLabel(item) {
+    if (!item?.line_id) return "";
+    const low = item.evidence?.low_character_count;
+    return `第 ${item.line_index || item.line_id} 行` + (low ? ` · ${low} 个低分字符` : "");
   }
 
   function setDownloads(report) {
@@ -231,8 +259,8 @@
     dom.reviewedNote.textContent = summary.reviewed_anomaly_pages > 0
       ? `（其中 ${summary.reviewed_anomaly_pages} 页仍有异常记录）` : "";
     dom.clean.textContent = String(summary.clean_pages);
-    const unknownClean = (report.unknown_pages || []).filter(page =>
-      !report.items.some(item => item.page === page)).length;
+    const flagged = new Set(report.items.map(item => item.page));
+    const unknownClean = (report.unknown_pages || []).filter(page => !flagged.has(page)).length;
     const notes = [];
     if (summary.clean_pages > 0) notes.push(`已核对 ${summary.clean_reviewed_pages} 页、未核对 ${summary.clean_unreviewed_pages} 页`);
     if (unknownClean > 0) notes.push(`${unknownClean} 页仅完成报告检查`);
@@ -284,24 +312,36 @@
     row.dataset.id = item.id;
     row.dataset.page = String(item.page);
     if (item.block_id) row.dataset.blockId = item.block_id;
+    if (item.line_id) {
+      row.dataset.lineId = item.line_id;
+      row.dataset.reviewStatus = lineReviewStatus(item);
+    }
     const main = el("button", "quality-item");
     main.type = "button";
     main.dataset.id = item.id;
     main.setAttribute("aria-current", item.id === state.selectedId ? "true" : "false");
     const label = blockLabel(item);
-    const where = [`第 ${item.page} 页`, label].filter(Boolean).join("，");
+    const line = lineLabel(item);
+    const where = [`第 ${item.page} 页`, label, line].filter(Boolean).join("，");
+    const lineStatus = item.line_id ? `，复核状态：${lineStatusLabels[lineReviewStatus(item)]}` : "";
     main.setAttribute("aria-label",
-      `${where}，${item.severity_label}，${item.category_label}：${item.title}。${item.reason}`);
+      `${where}，${item.severity_label}，${item.category_label}：${item.title}。${item.reason}${lineStatus}`);
     const meta = el("span", "quality-item-meta");
     meta.append(
       el("span", `quality-sev quality-sev-${item.severity}`, item.severity_label || item.severity),
       el("span", "quality-cat", item.category_label || item.category),
       el("span", "quality-page", `第 ${item.page} 页`),
     );
-    if (reviewed.has(item.page)) meta.append(el("span", "quality-tag", "已核对"));
+    if (item.line_id) {
+      const status = lineReviewStatus(item);
+      meta.append(el("span", `quality-tag quality-line-tag quality-line-${status}`,
+        `识别行：${lineStatusLabels[status]}`));
+    } else if (reviewed.has(item.page)) {
+      meta.append(el("span", "quality-tag", "已核对"));
+    }
     const body = el("span", "quality-item-body");
     body.append(el("strong", "quality-title", item.title || "异常"), el("span", "quality-reason", item.reason || ""));
-    if (label) body.append(el("span", "quality-block", label));
+    if (label || line) body.append(el("span", "quality-block", [label, line].filter(Boolean).join(" · ")));
     main.append(meta, body);
     const jump = el("button", "btn quality-jump", "定位");
     jump.type = "button";
@@ -319,7 +359,9 @@
     dom.next.disabled = busy || index < 0 || index >= items.length - 1;
     dom.locate.disabled = busy || !selected;
     dom.refresh.disabled = busy;
-    const where = selected ? [`第 ${selected.page} 页`, blockLabel(selected)].filter(Boolean).join("，") : "";
+    const where = selected
+      ? [`第 ${selected.page} 页`, blockLabel(selected), lineLabel(selected)].filter(Boolean).join("，")
+      : "";
     dom.locate.setAttribute("aria-label", selected
       ? `定位到${where}` : "定位到所选异常");
   }
@@ -329,7 +371,8 @@
     const index = items.findIndex(item => item.id === state.selectedId);
     if (index < 0) { dom.announce.textContent = "当前没有可定位的异常项。"; return; }
     const item = items[index];
-    dom.announce.textContent = `已选择第 ${index + 1} 项，共 ${items.length} 项：第 ${item.page} 页，${item.category_label}，${item.title}。`;
+    const lineNote = item.line_id ? `，识别行${lineStatusLabels[lineReviewStatus(item)]}` : "";
+    dom.announce.textContent = `已选择第 ${index + 1} 项，共 ${items.length} 项：第 ${item.page} 页，${item.category_label}，${item.title}${lineNote}。`;
   }
 
   function selectItem(id, { focus = false, announce = true } = {}) {
@@ -338,6 +381,11 @@
     if (!item) return;
     const changed = state.selectedId !== id;
     state.selectedId = id;
+    if (!dom.list.querySelector(`.quality-row[data-id="${CSS.escape(id)}"]`)) {
+      renderList({ focus });
+      if (announce) announceSelected();
+      return;
+    }
     for (const row of dom.list.children) {
       const button = row.querySelector(".quality-item");
       const current = row.dataset.id === id;
@@ -369,13 +417,23 @@
       state.selectedId = items[0]?.id || null;
     }
     const reviewed = reviewedSet();
-    dom.list.replaceChildren(...items.map(item => renderRow(item, reviewed)));
+    const offset = Math.max(0, Math.floor(items.findIndex(row => row.id === state.selectedId) / listSize)) * listSize;
+    dom.window.hidden = items.length <= listSize;
+    dom.window.replaceChildren();
+    if (!dom.window.hidden) {
+      for (let i = 0; i < items.length; i += listSize) {
+        dom.window.add(new Option(`第 ${i + 1}–${Math.min(i + listSize, items.length)} 项`, i));
+      }
+      dom.window.value = String(offset);
+    }
+    dom.list.replaceChildren(...items.slice(offset, offset + listSize).map(item => renderRow(item, reviewed)));
+    dom.list.scrollTop = 0;
     const total = report.summary.items;
     if (!items.length) {
       dom.empty.hidden = false;
       dom.empty.textContent = total === 0
-        ? "全书未发现异常项。原始识别记录与当前校订稿均未发现需要核对的问题。"
-        : "当前筛选条件下没有异常项，可调整类型、风险或“只看未核对”，或点击“重置筛选”。";
+        ? "全书未发现异常项。"
+        : "当前筛选条件下没有异常项。";
     } else {
       dom.empty.hidden = true;
       dom.empty.textContent = "";
@@ -419,6 +477,7 @@
     state.error = null;
     state.report = null;
     state.selectedId = null;
+    dom.window.hidden = true;
     dom.meta.textContent = "正在汇总全书…";
     for (const node of [dom.pages, dom.anomaly, dom.reviewed, dom.clean]) node.textContent = "—";
     dom.reviewedNote.textContent = "";
@@ -442,6 +501,7 @@
     state.loading = false;
     state.report = null;
     state.selectedId = null;
+    dom.window.hidden = true;
     dom.meta.textContent = "无法读取质量报告";
     for (const node of [dom.pages, dom.anomaly, dom.reviewed, dom.clean]) node.textContent = "—";
     dom.reviewedNote.textContent = "";
@@ -544,6 +604,9 @@
       if (!ok) return;
       closePanel();
       await api.go(item.page, item.block_id || undefined);
+      if (item.line_id && api.page?.() === item.page) {
+        window.ebkitLineReview?.open(item.line_id);
+      }
     } catch (error) {
       api.error?.(error?.message || "定位失败，请重试。");
     } finally {

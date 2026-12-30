@@ -1,0 +1,73 @@
+#line-review-dialog { width: min(880px, 95vw); background: white; }
+#line-review-dialog[open] { display: flex; flex-direction: column; }
+#line-review-dialog :is(.dialog-head, .dialog-foot) { padding-block: 11px; }
+#line-review-dialog .dialog-content { padding-block: 14px 18px; }
+#lr-title { gap: 12px; }
+#lr-page { font-weight: 450; }
+#line-review-dialog .lr-filters { flex-wrap: wrap; margin-bottom: 14px; font-size: 13px; }
+#line-review-dialog .lr-filters .tools { gap: 5px; }
+#line-review-dialog .lr-filters button { padding-inline: 9px; }
+#line-review-dialog .lr-filters button span { font-size: 12px; }
+#lr-threshold { width: 56px; margin: 0; padding: 5px; }
+#lr-empty { padding: 44px 16px; text-align: center; color: var(--muted); }
+#line-review-dialog .lr-nav { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; }
+#lr-line { width: 100%; text-overflow: ellipsis; }
+#line-review-dialog .lr-info { margin: 15px 0 7px; }
+#lr-summary { font-size: 14px; font-weight: 600; color: var(--deep); overflow-wrap: anywhere; text-wrap: balance; }
+#lr-fit { padding: 4px; min-width: 46px; }
+#lr-preview {
+  display: flex; min-height: 95px; max-height: min(24dvh, 220px); overflow: auto;
+  background: #e7ece8 radial-gradient(#a5b5ad69 .7px, transparent .8px) 0 0 / 11px 11px;
+  border: 1px solid var(--line); border-radius: 9px;
+}
+#lr-canvas, #lr-image-state { margin: auto; flex: none; }
+#lr-canvas { height: auto; box-shadow: 0 2px 6px #1937311c; }
+#lr-image-state { flex-shrink: 1; text-align: center; }
+#lr-image-state:empty { display: none; }
+#line-review-dialog .lr-sample { margin-top: 14px; overflow-wrap: anywhere; }
+#line-review-dialog .lr-sample .bar { font-size: 14px; gap: 4px 12px; flex-wrap: wrap; }
+#lr-original, #lr-candidate, #lr-input { white-space: pre-wrap; font: 18px/1.8 system-ui, sans-serif; }
+#lr-original, #lr-candidate { margin-top: 4px; }
+#lr-original button { padding: 0; border: 0; border-radius: 3px; background: transparent; }
+#lr-original button:hover, #lr-original button[aria-pressed=true] { box-shadow: 0 0 0 1.5px var(--green); }
+#lr-original .lr-diff { color: #972e25; background: #ffede9; }
+#lr-original .lr-low { text-decoration: underline wavy #ac470b; text-underline-offset: 4px; }
+#lr-candidate mark { color: var(--deep); background: #cef0de; font-weight: 650; }
+#lr-score { margin-top: 5px; }
+#line-review-dialog .lr-edit-head { margin: 12px 0 4px; font-weight: 600; font-size: 14px; }
+#lr-locate { color: var(--green); }
+#lr-input {
+  display: block; width: 100%; padding: 8px 11px; color: var(--ink); background: #fcfdfa;
+  border: 1px solid #afc6bd; border-radius: 9px; resize: vertical;
+}
+#lr-input[readonly] { color: #54625b; border-color: var(--line); background: #f7f8f6; }
+#lr-help { margin-top: 6px; }
+#lr-input[readonly] + #lr-help { color: var(--orange); }
+#line-review-dialog .dialog-foot { background: #fcfdfa; }
+#line-review-dialog .dialog-foot:has(#lr-actions[hidden]):has(#lr-message:empty):has(#lr-error:empty) { display: none; }
+#lr-error { color: var(--red); font-size: 14px; }
+#lr-message { color: var(--green); }
+#lr-actions { flex-wrap: wrap; }
+#lr-actions .btn { min-height: 38px; padding-inline: 16px; }
+#lr-clear { margin-right: auto; }
+#lr-actions:not([hidden]) { margin-top: 6px; }
+@media (max-width: 640px) {
+  #line-review-dialog { width: 100vw; height: 100dvh; max-height: 100dvh; border-radius: 0; margin: 0; }
+  #line-review-dialog :is(.dialog-head, .dialog-foot, .dialog-content) { padding: 7px 12px; }
+  #line-review-dialog .dialog-content { flex: 1; padding-block: 10px 14px; }
+  #line-review-dialog :is(.btn, select, input) { min-height: 42px; }
+  #line-review-dialog .lr-filters { gap: 6px; margin-bottom: 10px; }
+  #line-review-dialog .lr-filters button, #lr-actions .btn { padding-inline: 7px; }
+  #line-review-dialog .lr-filters label { margin-left: auto; }
+  #line-review-dialog .lr-info { margin-top: 8px; }
+  #lr-summary { font-size: 13px; }
+  #lr-preview { min-height: 74px; }
+  #lr-original, #lr-candidate, #lr-input { font-size: 17px; }
+  #lr-actions { gap: 5px; }
+  #lr-actions .btn { flex: 1 0 auto; }
+  #line-review-dialog .dialog-foot { padding-bottom: max(9px, env(safe-area-inset-bottom)); }
+}
+@media (max-height: 420px) {
+  #line-review-dialog[open] { overflow: auto; display: block; }
+  #line-review-dialog .dialog-content { overflow: visible; }
+}

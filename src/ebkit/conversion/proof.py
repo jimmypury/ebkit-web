@@ -9,6 +9,7 @@ from pathlib import Path
 import fitz
 
 from ebkit.infra.jsonio import atomic_write_text
+from .document import native_rows, page_snapshot
 from .layout import _crop, page_layout
 from .formula import FormulaBook, public_formula
 from .layout_model import LayoutReader
@@ -32,7 +33,7 @@ def _points(coords, rect):
     return fitz.Rect(*(v * dim / 1000 for v, dim in zip(coords, (rect.width, rect.height) * 2))) & rect
 
 
-def snapshot(folder, page, blocks, *, source='pdf', warnings=(), margins=()):
+def snapshot(folder, page, blocks, *, source='pdf', warnings=(), margins=(), rows=()):
     """将阅读顺序、原始区域、脚注与数学片段保存成可恢复的数据。"""
     n = page.number + 1
     rect = page.rect
@@ -73,7 +74,7 @@ def snapshot(folder, page, blocks, *, source='pdf', warnings=(), margins=()):
         if inline_formulas:
             item['inline_formulas'] = inline_formulas
         items.append(item)
-    data = dict(schema=1, page=n, blocks=items, inline=inline, warnings=list(warnings))
+    data = page_snapshot(page, items, inline, warnings, rows)
     atomic_write_text(folder / f'{n}.json', json.dumps(data, ensure_ascii=False, allow_nan=False))
     return data
 
@@ -98,7 +99,8 @@ def recover_page(output, page, report, detector, temp):
     blocks, _ = page_layout(page, display, _headings(raw), scripts, temp, n, scan, _render, raw,
                             detections=predictions)
     recover_semantics(blocks, toc=report['outline'], page_no=n, page_rect=page.rect)
-    return snapshot(folder, page, blocks, source='ocr' if scan else 'pdf', warnings=detector.warnings)
+    return snapshot(folder, page, blocks, source='ocr' if scan else 'pdf', warnings=detector.warnings,
+                    rows=native_rows(page, raw))
 
 
 def load_page(output: Path, n: int, image: bool):
@@ -158,6 +160,10 @@ def _restore(page, items, inline, temp):
                 block['alt'] = text
             if kind == 'table' and item.get('rows'):
                 block['rows'] = item['rows']
+                if item.get('continue_table'):
+                    block['continue_table'] = True
+                if item.get('grid'):
+                    block['grid'] = item['grid']
             else:
                 suffix = 'jpg' if kind == 'figure' else 'png'
                 image = temp / f'{n}-{j}.{suffix}'
@@ -187,6 +193,38 @@ def _restore(page, items, inline, temp):
             texts.append(text)
         blocks.append(block)
     return {'text': '\n'.join(texts), 'blocks': blocks}
+
+
+def _join_tables(pages, warnings):
+    """Join only adjacent, explicitly linked tables in the EPUB view of the draft.
+
+    Retain every row (including repeated headings) and anchor the source page
+    inside its first cell. The PDF, saved grids and their OCR coordinates stay local.
+    """
+    previous = None
+    joined = []
+    for n, record in enumerate(pages, 1):
+        blocks = record['blocks']
+        continued = False
+        for index, block in enumerate(blocks):
+            if not block.get('continue_table'):
+                continue
+            if index or not previous or not previous.get('rows') or not block.get('rows'):
+                warnings.append(f'第 {n} 页未能接续表格，需将两张结构表格排在相邻页的页尾和页首。')
+                continue
+            if sum(c['colspan'] for c in previous['rows'][0]) != sum(c['colspan'] for c in block['rows'][0]):
+                warnings.append(f'第 {n} 页表格与上页列数不同，已保留两张独立表格。')
+                continue
+            previous.setdefault('continuations', []).append((n, block))
+            joined.append(n)
+            continued = True
+        if continued:
+            record['continued_table'] = True
+            blocks.pop(0)
+            if not blocks:
+                continue
+        previous = blocks[-1] if blocks and blocks[-1]['kind'] == 'table' else None
+    return joined
 
 
 def _page_features(page):
@@ -295,6 +333,7 @@ def export_review(output: Path, target: Path, draft: dict, progress):
             verify_pdf.unlink(missing_ok=True)
             raise
         progress(92, '生成校订版 EPUB')
+        joined_tables = _join_tables(pages, warnings)
         lang = 'zh' if any(re.search('[\u4e00-\u9fff]', p['text']) for p in pages[:50]) else 'und'
         write_epub(target / 'book.epub', title=title, author=author, pages=pages, toc=toc, language=lang)
         formula_report = formulas.finish(target, warnings)
@@ -315,7 +354,7 @@ def export_review(output: Path, target: Path, draft: dict, progress):
     summary = dict(revision=draft['revision'], title=title, author=author, pages=total, outline=toc,
                    edited_pages=sorted(map(int, draft['changes'])), reviewed_pages=draft['reviewed_pages'],
                    warnings=warnings, remote_calls=0, margins=margin_counts, **formula_report,
-                   pdf_mode=mode,
+                   pdf_mode=mode, continued_table_pages=joined_tables,
                    pdf={'mode': mode, 'rebuilt_pages': rebuilt_pages, 'kept_pages': kept_pages,
                         'skipped': skipped},
                    note=note)

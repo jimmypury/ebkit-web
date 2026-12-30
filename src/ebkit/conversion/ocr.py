@@ -24,13 +24,11 @@ NAMES = {'rapidocr': 'RapidOCR', 'hybrid': '智能混合', 'deepseek-ocr-2': 'De
 # Hybrid prefers the smaller and faster bundle when both specialist engines are installed.
 HYBRID_ORDER = ('glm-ocr', 'deepseek-ocr-2')
 # Bump whenever hybrid thresholds or its conflict policy change; checkpoints key on it.
-HYBRID_POLICY_VERSION = 1
+HYBRID_POLICY_VERSION = 2
 # RapidOCR rows below this confidence trigger a specialist review in hybrid mode.
 LOW_CONFIDENCE = 0.80
 # At least one base line needs this many normalized characters before alignment is attempted.
 MIN_ALIGNABLE = 4
-# Uncertain differences are counted in full but only this many compact items are reported.
-MAX_UNCERTAIN_ITEMS = 20
 # Replacement/private-use/control characters and empty boxes hint at garbled recognition.
 SUSPICIOUS_RE = re.compile('[\ufffd\ue000-\uf8ff\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u25a1\u25af]')
 
@@ -109,6 +107,24 @@ def _suspicious(text):
     return isinstance(text, str) and SUSPICIOUS_RE.search(text) is not None
 
 
+def _low_chars(row):
+    """True when RapidOCR reported a low-confidence visible character in the line."""
+    chars = row.get('characters') if isinstance(row, dict) else None
+    if not isinstance(chars, list):
+        return False
+    from .document import CHARACTER_THRESHOLD
+
+    for ch in chars:
+        if not isinstance(ch, dict):
+            continue
+        value = ch.get('confidence')
+        text = ch.get('text')
+        if (type(value) in (int, float) and math.isfinite(value) and value < CHARACTER_THRESHOLD
+                and isinstance(text, str) and text.strip()):
+            return True
+    return False
+
+
 def _base_stats(event, rows):
     scores = [value for value in (_confidence(row) for row in rows) if value is not None]
     event['low_confidence'] = sum(1 for row in rows if _low(row))
@@ -144,32 +160,86 @@ def _empty_output(error):
     return getattr(error, 'empty_result', False) is True or str(error) == '本地 OCR 未返回可用文字'
 
 
-def _compare(base, aligned):
-    """Adopt specialist changes only for low-confidence or suspicious lines without conflicts."""
-    from .ocr_alignment import numeric_conflict
+def _uncertain_item(kind, index, row):
+    box = row.get('box')
+    return dict(kind=kind, index=index,
+                box=list(box) if isinstance(box, (list, tuple)) else None,
+                confidence=_confidence(row))
 
-    applied, kept = 0, []
-    for index, (old, new) in enumerate(zip(base, aligned)):
-        before, after = old.get('text'), new.get('text')
-        if not isinstance(before, str) or before == after:
+
+def _mark(row, *, original, candidate, candidate_engine, engine, flags):
+    """Attach line-level review evidence without touching text/box/confidence/characters."""
+    row['original_text'] = original
+    if candidate is not None:
+        row['candidate'] = candidate
+        row['candidate_engine'] = candidate_engine
+    row['engine'] = engine
+    merged = [flag for flag in row.get('flags', ()) if isinstance(flag, str)]
+    for flag in flags:
+        if flag not in merged:
+            merged.append(flag)
+    row['flags'] = merged
+
+
+def _decide(base, alignment, specialist, event):
+    """Keep evidence on the immutable rows. The public event contains no transcription."""
+    from .ocr_alignment import conflict_flags
+
+    aligned, matched = alignment
+    details = getattr(alignment, 'details', None)
+    reliable = matched > 0 and matched * 2 >= len(base)
+    rows = [dict(row) for row in base]
+    items = []
+    corrected = rejected = unmatched = exact = 0
+    for index, (old, row) in enumerate(zip(base, rows)):
+        before = old['text']
+        if details is not None:
+            candidate = details.candidates[index]
+        elif matched == len(base) and index < len(aligned):
+            candidate = aligned[index].get('text')
+        else:
+            candidate = None
+        if not candidate:
+            unmatched += 1
+            if reliable and (_low(old) or _low_chars(old) or _suspicious(before)):
+                _mark(row, original=before, candidate=None, candidate_engine=None,
+                      engine='rapidocr', flags=['unmatched'])
+                items.append(_uncertain_item('unmatched', index, old))
             continue
-        box = old.get('box')
-        item = dict(index=index, box=list(box) if isinstance(box, (list, tuple)) else None,
-                    confidence=_confidence(old))
-        if not (_low(old) or _suspicious(before)):
-            kept.append(dict(kind='high_confidence_diff', **item))
-            new['text'] = before
+        if candidate == before:
+            exact += 1
             continue
-        if not isinstance(after, str) or numeric_conflict(before, after):
-            kept.append(dict(kind='digit_conflict', **item))
-            new['text'] = before
+        flags = conflict_flags(before, candidate)
+        if _suspicious(candidate):
+            flags.append('suspicious_candidate')
+        if not flags and not reliable:
+            # Do not offer an unverified replacement on an unalignable page.
             continue
-        if _suspicious(after) and not _suspicious(before):
-            kept.append(dict(kind='suspicious_candidate', **item))
-            new['text'] = before
-            continue
-        applied += 1
-    return applied, kept
+        if not flags and not (_low(old) or _suspicious(before)):
+            flags.append('high_confidence_diff')
+        if flags:
+            rejected += 1
+            items.append(_uncertain_item(flags[0], index, old))
+        else:
+            row['text'] = candidate
+            corrected += 1
+        _mark(row, original=before, candidate=candidate, candidate_engine=specialist,
+              engine='rapidocr' if flags else specialist, flags=flags or ['auto_corrected'])
+    extra = details.extra_lines if details else 0
+    event.update(matched_lines=matched, exact_lines=exact, rejected_lines=rejected,
+                 unmatched_lines=unmatched, extra_lines=extra, auto_corrected_lines=corrected,
+                 uncertain=len(items), uncertain_items=items, upgraded=bool(corrected))
+    if not reliable:
+        event['alignment_status'] = 'unreliable'
+    elif rejected:
+        event['alignment_status'] = 'conflict'
+    elif unmatched or extra or matched != len(base):
+        event['alignment_status'] = 'partial'
+    elif corrected:
+        event['alignment_status'] = 'corrected'
+    else:
+        event['alignment_status'] = 'exact'
+    return rows
 
 
 class Reader:
@@ -267,7 +337,13 @@ class Reader:
                     anchors = self.rapid(image, width, height)
                     _base_stats(event, anchors)
                     if anchors:
-                        rows, matched = align_text(self.transcribe(image), anchors)
+                        alignment = align_text(self.transcribe(image), anchors)
+                        rows, matched = alignment
+                        for row, anchor in zip(rows, anchors):
+                            if row['text'] != anchor['text']:
+                                _mark(row, original=anchor['text'], candidate=row['text'],
+                                      candidate_engine=self.engine, engine=self.engine,
+                                      flags=['auto_corrected'])
                         self._note_local(event)
                         event['matched_lines'] = matched
                         event['anchor_lines'] = len(anchors)
@@ -311,7 +387,8 @@ class Reader:
             event['uncertain_items'].append(dict(kind=uncertain, index=None, box=None, confidence=None))
         event.update(engine='rapidocr', fallback=True, hybrid_outcome='fallback', reason=reason)
         if not self.fallback:
-            raise ModelError(f'第 {page_no} 页 {NAMES[specialist]} 失败，未允许回退。{reason}')
+            where = f'第 {page_no} 页' if page_no else '当前选区'
+            raise ModelError(f'{where} {NAMES[specialist]} 失败，未允许回退。{reason}')
         if temporary:
             label = '结果未采用' if disable is False or _empty_output(error) else '暂时不可用'
             warnings.append(f'第 {page_no} 页 {NAMES[specialist]} {label}，已保留 RapidOCR 基础结果。{reason}')
@@ -329,12 +406,15 @@ class Reader:
         base = self.rapid(image, width, height)
         _base_stats(event, base)
         event['anchor_lines'] = len(base)
+        event['low_character_lines'] = sum(_low_chars(row) for row in base)
         if not base:
             event.update(engine='none', hybrid_outcome='skipped', reason='未检测到可靠行框，跳过专用模型')
             return []
         reasons = []
         if event['low_confidence']:
             reasons.append('low_confidence')
+        if event['low_character_lines']:
+            reasons.append('low_character')
         if any(_suspicious(row.get('text')) for row in base):
             reasons.append('suspicious')
         event['upgrade_reasons'] = reasons
@@ -364,89 +444,39 @@ class Reader:
         except ModelError as error:
             self._note_local(event)
             return self._hybrid_failure(event, base, specialist, page_no, warnings, error)
-        aligned, matched = align_text(transcript, base)
-        event['matched_lines'] = matched
-        if not matched:
-            return self._hybrid_failure(event, base, specialist, page_no, warnings,
-                                        ModelError('转录内容与原页行框不匹配'), disable=False)
-        if matched * 2 < len(base):
-            return self._hybrid_failure(event, base, specialist, page_no, warnings,
-                                        ModelError('专用转录与原页行框可靠匹配不足'), disable=False,
-                                        uncertain='unreliable_alignment')
-        applied, kept = _compare(base, aligned)
-        event['uncertain'] = len(kept)
-        event['uncertain_items'] = kept[:MAX_UNCERTAIN_ITEMS]
-        event['upgraded'] = applied > 0
-        if applied:
-            event.update(engine=specialist, hybrid_outcome='upgraded',
-                         reason='低分或异常行已由专用模型复核替换' if not kept else
-                         '部分低分或异常行已由专用模型替换，风险差异保留基础文字')
-        else:
-            event.update(engine='rapidocr', hybrid_outcome='reviewed',
-                         reason='专用结果与基础结果存在风险差异，保留基础文字并标记复核' if kept else
-                         '专用模型复核一致，保留基础文字')
-        return aligned
+        rows = _decide(base, align_text(transcript, base), specialist, event)
+        if event['alignment_status'] == 'unreliable':
+            reason = '专用转录与原页行框可靠匹配不足' if event['matched_lines'] else '转录内容与原页行框不匹配'
+            return self._hybrid_failure(event, rows, specialist, page_no, warnings,
+                                        ModelError(reason), disable=False,
+                                        uncertain='unreliable_alignment' if not event['uncertain'] else None)
+        notes = []
+        if event['upgraded']:
+            notes.append(f"已替换 {event['auto_corrected_lines']} 行低分或异常文字")
+        if event['uncertain']:
+            notes.append(f"{event['uncertain']} 处风险差异保留基础文字，请复核")
+        if event['matched_lines'] < len(base) or event['extra_lines']:
+            notes.append(f"可靠匹配 {event['matched_lines']}/{len(base)} 行，另有 {event['extra_lines']} 行转录未定位")
+        event.update(engine=specialist if event['upgraded'] else 'rapidocr',
+                     hybrid_outcome='upgraded' if event['upgraded'] else 'reviewed',
+                     reason='，'.join(notes) if notes else '专用模型复核一致，保留基础文字')
+        return rows
 
     def _hybrid_crop(self, image, width, height, join_text):
-        from .ocr_alignment import align_text
-
-        def joined(rows):
-            text = ''
-            for row in rows:
-                text = join_text(text, row['text'])
-            return text
-
-        def result(engine, text, warning='', upgraded=False, reason=''):
-            return self._with_local(dict(mode='ocr', engine=engine, text=text, warning=warning,
-                                         requested='hybrid', upgraded=upgraded, reason=reason))
-
-        stats = dict(page=0, low_confidence=0, min_confidence=None)
-        base = self.rapid(image, width, height)
-        _base_stats(stats, base)
-        if not base:
-            return result('rapidocr', '', reason='未检测到可靠行框')
-        reasons = []
-        if stats['low_confidence']:
-            reasons.append('low_confidence')
-        if any(_suspicious(row.get('text')) for row in base):
-            reasons.append('suspicious')
-        if not reasons:
-            return result('rapidocr', joined(base), reason='置信度充足且无异常字符，未调用专用模型')
-        if self.disabled:
-            reason = '专用模型此前失败，本次使用 RapidOCR 基础结果'
-            return result('rapidocr', joined(base), warning=reason + '。', reason=reason)
-        specialist = self._specialist_engine()
-        if specialist is None:
-            reason = '未安装可用的专用模型，使用 RapidOCR 基础结果'
-            return result('rapidocr', joined(base), warning=reason + '。', reason=reason)
-        if not _alignable(base):
-            reason = '行框可对齐内容不足，保留 RapidOCR 基础结果'
-            return result('rapidocr', joined(base), warning=reason + '。', reason=reason)
-        try:
-            transcript = self.transcribe(image, specialist)
-        except ModelError as error:
-            if not self.fallback:
-                raise ModelError(f'{NAMES[specialist]} 失败，未允许回退。{error}') from None
-            if not (_temporary(error) or _empty_output(error)):
-                self.disabled = True
-            reason = str(error)
-            return result('rapidocr', joined(base), warning=f'{reason}。已保留 RapidOCR 基础结果。',
-                          reason=reason)
-        aligned, matched = align_text(transcript, base)
-        if not matched or matched * 2 < len(base):
-            reason = '转录内容与原页行框不匹配' if not matched else '专用转录与原页行框可靠匹配不足'
-            if not self.fallback:
-                raise ModelError(f'{NAMES[specialist]} 失败，未允许回退。{reason}')
-            return result('rapidocr', joined(base), warning=f'{reason}。已保留 RapidOCR 基础结果。',
-                          reason=reason)
-        applied, kept = _compare(base, aligned)
-        if applied:
-            reason = ('部分低分或异常行已由专用模型替换，风险差异保留基础文字' if kept else
-                      '低分或异常行已由专用模型复核替换')
-            return result(specialist, joined(aligned), upgraded=True, reason=reason)
-        reason = ('专用结果与基础结果存在风险差异，保留基础文字' if kept else '专用模型复核一致，保留基础文字')
-        warning = '专用结果与基础结果存在风险差异，已保守保留基础文字。' if kept else ''
-        return result('rapidocr', joined(aligned), warning=warning, reason=reason)
+        # Use the same decisions without adding crop requests to the whole-book report.
+        event = dict(page=0, fallback=False)
+        rows = self._hybrid(image, width, height, 0, [], event)
+        text = ''
+        for row in rows:
+            text = join_text(text, row['text'])
+        status = event.get('alignment_status')
+        review = bool(event['fallback'] or event['uncertain'] or status == 'partial' or
+                      (not status and event['upgrade_reasons']) or _suspicious(text))
+        reason = event['reason']
+        return self._with_local(dict(mode='ocr', engine=event['engine'], text=text,
+                                     warning=reason if review else '', needs_review=review,
+                                     requested='hybrid', upgraded=event['upgraded'], reason=reason,
+                                     alignment_status=status, uncertain_items=event['uncertain_items']))
 
     def crop(self, image, width, height):
         """The user supplied the geometry. Use the specialist output directly, without matching."""

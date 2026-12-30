@@ -10,7 +10,8 @@ import json
 from fastapi import HTTPException, Request
 from starlette.concurrency import run_in_threadpool
 
-from .proof_store import check, number, string, validate_toc
+from .proof_store import (check, normalize_line_reviews, number, page_line_reviews, string,
+                          validate_line_reviews, validate_toc)
 
 
 def _canonical(value):
@@ -35,6 +36,14 @@ def _page_diff(state, target, current, page, target_reviewed, current_reviewed):
     """比较历史目标页与当前页；added 表示恢复后新增，removed 表示恢复后移除。"""
     target_blocks, target_changed = _effective(state, target, page)
     current_blocks, current_changed = _effective(state, current, page)
+    target_reviews = page_line_reviews(target, page)
+    current_reviews = page_line_reviews(current, page)
+    reviews_changed = target_reviews != current_reviews
+    review_diff = {
+        'current': current_reviews, 'target': target_reviews,
+        'changed': sorted(key for key in set(target_reviews) | set(current_reviews)
+                          if target_reviews.get(key) != current_reviews.get(key)),
+    }
     original, unavailable = None, False
 
     def base():
@@ -47,19 +56,21 @@ def _page_diff(state, target, current, page, target_reviewed, current_reviewed):
         return original
 
     if not target_changed and not current_changed:
-        if target_reviewed == current_reviewed:
+        if target_reviewed == current_reviewed and not reviews_changed:
             return None
         return {'page': page, 'changed': True, 'content_changed': False, 'order_changed': False,
                 'reviewed': {'current': current_reviewed, 'target': target_reviewed},
+                'line_reviews': review_diff,
                 'added': [], 'removed': [], 'modified': [], 'blocks': []}
     target_list = target_blocks if target_changed else base()
     current_list = current_blocks if current_changed else base()
     if unavailable:
         return {'page': page, 'changed': True, 'content_changed': True, 'order_changed': False,
                 'reviewed': {'current': current_reviewed, 'target': target_reviewed},
+                'line_reviews': review_diff,
                 'added': [], 'removed': [], 'modified': [], 'blocks': [], 'unknown': True}
     content_changed = _canonical(target_list) != _canonical(current_list)
-    if not content_changed and target_reviewed == current_reviewed:
+    if not content_changed and target_reviewed == current_reviewed and not reviews_changed:
         return None
 
     def index(blocks):
@@ -95,6 +106,7 @@ def _page_diff(state, target, current, page, target_reviewed, current_reviewed):
     return {'page': page, 'changed': True, 'content_changed': content_changed,
             'order_changed': order_changed,
             'reviewed': {'current': current_reviewed, 'target': target_reviewed},
+            'line_reviews': review_diff,
             'added': added, 'removed': removed, 'modified': modified, 'blocks': blocks}
 
 
@@ -107,6 +119,11 @@ def _diff(state, target, current):
                 candidates.add(int(key))
         candidates.update(n for n in snapshot['reviewed_pages']
                           if type(n) is int and 1 <= n <= total)
+        reviews = snapshot.get('line_reviews')
+        if isinstance(reviews, dict):
+            for key in reviews:
+                if str(key).isdecimal() and 1 <= int(key) <= total:
+                    candidates.add(int(key))
     target_reviewed = {n for n in target['reviewed_pages'] if type(n) is int}
     current_reviewed = {n for n in current['reviewed_pages'] if type(n) is int}
     pages = []
@@ -155,13 +172,38 @@ def _restore(ident, body, jobs, store):
         for key in snapshot['changes']:
             check(isinstance(key, str) and key.isdecimal() and 1 <= int(key) <= state.total,
                   '该历史版本包含无效页面，无法恢复')
-        if body.get('page') is not None:
-            page = number(body['page'], state.total)
+        try:
+            raw_reviews = normalize_line_reviews(snapshot.get('line_reviews', {}))
+        except HTTPException:
+            raise HTTPException(409, '该历史版本数据不完整，无法恢复') from None
+        restored_reviews = {}
+        single = number(body['page'], state.total) if body.get('page') is not None else None
+        for key, reviews in raw_reviews.items():
+            if single is not None and key != str(single):
+                continue
+            check(1 <= int(key) <= state.total, '该历史版本包含无效页面，无法恢复')
+            try:
+                original = json.loads(state.original(int(key)).read_bytes())
+            except (OSError, ValueError):
+                raise HTTPException(409, '该历史版本包含无效的行级复核标记，无法恢复') from None
+            if not isinstance(original, dict):
+                raise HTTPException(409, '该历史版本包含无效的行级复核标记，无法恢复')
+            try:
+                checked = validate_line_reviews(reviews, original.get('lines', []))
+            except HTTPException:
+                raise HTTPException(409, '该历史版本包含无效的行级复核标记，无法恢复') from None
+            if checked:
+                restored_reviews[key] = checked
+        if single is not None:
+            page = single
             current_blocks = draft['changes'].get(str(page))
             restored_blocks = state.history_page(snapshot, page)
             target_reviewed = page in reviewed_pages
             current_reviewed = page in draft['reviewed_pages']
-            check(current_blocks != restored_blocks or current_reviewed != target_reviewed,
+            target_reviews = restored_reviews.get(str(page), {})
+            current_reviews = page_line_reviews(draft, page)
+            check(current_blocks != restored_blocks or current_reviewed != target_reviewed
+                  or current_reviews != target_reviews,
                   '该页在此历史版本中与当前一致，无需恢复')
             if restored_blocks is None:
                 draft['changes'].pop(str(page), None)
@@ -173,9 +215,18 @@ def _restore(ident, body, jobs, store):
             else:
                 reviewed.discard(page)
             draft['reviewed_pages'] = sorted(reviewed)
+            book_reviews = draft.setdefault('line_reviews', {})
+            check(isinstance(book_reviews, dict), '校订稿数据格式无效')
+            if target_reviews:
+                book_reviews[str(page)] = target_reviews
+            else:
+                book_reviews.pop(str(page), None)
             result = state.commit(draft, reason=f'恢复第 {page} 页至版本 {target}')
-            blocks = state.page(page)['blocks'] if state.original(page).is_file() else []
+            page_data = state.page(page) if state.original(page).is_file() else None
+            blocks = page_data['blocks'] if page_data else []
+            page_reviews = page_data['line_reviews'] if page_data else dict(target_reviews)
             return result | {'blocks': blocks, 'page': page, 'reviewed': page in reviewed,
+                             'line_reviews': page_reviews,
                              'restored': {'scope': 'page', 'target': target, 'page': page}}
         draft['title'] = title
         draft['author'] = author
@@ -183,6 +234,7 @@ def _restore(ident, body, jobs, store):
         draft['changes'] = {key: state.history_page(snapshot, int(key))
                             for key in snapshot['changes']}
         draft['reviewed_pages'] = sorted(set(reviewed_pages))
+        draft['line_reviews'] = restored_reviews
         result = state.commit(draft, reason=f'恢复整稿至版本 {target}')
         return result | {'restored': {'scope': 'draft', 'target': target}}
 

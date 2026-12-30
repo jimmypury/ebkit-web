@@ -6,8 +6,9 @@
   const tools = () => window.proofTools;
   const fieldNames = {
     text: "文字", kind: "类型", box: "选框", level: "级别", excluded: "排除",
-    break_before: "分段", rows: "表格", formula: "公式", inline_formulas: "行内公式",
+    break_before: "分段", rows: "表格", grid: "表格网格", formula: "公式", inline_formulas: "行内公式",
     text_edited: "手动校文", margin: "页眉页脚", source: "来源", confidence: "置信度",
+    continue_table: "接续上页表格",
   };
   const state = { current: null, versions: [], selected: null, diff: null, diffError: null, busy: false };
   let dialog, currentLabel, listBox, diffBox, confirmBox, statusBox;
@@ -66,7 +67,6 @@
     currentLabel.id = "history-current";
     currentLabel.setAttribute("role", "status");
     top.append(currentLabel, button("刷新", () => reload(), "btn plain"));
-    const hint = el("p", "hint", "自动保存与手动保存都会生成版本。恢复操作会生成更高的新版本，旧版本和历史导出继续保留。未同步的本地修改只保存在此浏览器，用于意外退出后提示恢复。");
     const layout = el("div", "history-layout");
     listBox = el("div", "history-list");
     listBox.id = "history-list";
@@ -90,7 +90,7 @@
     statusBox.id = "history-status";
     statusBox.setAttribute("role", "status");
     statusBox.hidden = true;
-    content.append(top, hint, layout, confirmBox, statusBox);
+    content.append(top, layout, confirmBox, statusBox);
     dialog.append(head, content);
     dialog.addEventListener("close", () => {
       closeConfirm();
@@ -190,7 +190,7 @@
     head.id = "history-diff-head";
     head.append(el("strong", "", `版本 ${target} 与当前版本 ${diff.revision}`));
     const whole = button("恢复整稿", () => askConfirm(
-      `恢复整稿至版本 ${target}？当前未保存的修改会先保存；恢复会生成新的版本，旧版本与导出继续保留。`,
+      `恢复整稿至版本 ${target}？将生成新版本，保留历史和导出。`,
       "确认恢复整稿", () => performRestore(target)), "btn");
     whole.disabled = diff.identical || state.busy;
     whole.title = diff.identical ? "该版本与当前稿相同" : "把整本书的正文、书目、目录和校订标记恢复到此版本";
@@ -233,6 +233,7 @@
       if (page.removed?.length) counts.push(`移除 ${page.removed.length} 块`);
       if (page.modified?.length) counts.push(`修改 ${page.modified.length} 块`);
       if (page.order_changed) counts.push("阅读顺序不同");
+      if (page.line_reviews?.changed?.length) counts.push(`${page.line_reviews.changed.length} 行校验状态不同`);
       if (!counts.length) counts.push(page.content_changed ? "内容不同" : "仅校订标记不同");
       bar.append(el("span", "history-counts", counts.join(" · ")));
       if (page.reviewed && page.reviewed.current !== page.reviewed.target) {
@@ -240,7 +241,7 @@
           `恢复后${page.reviewed.target ? "标记为已校订" : "取消已校订"}`));
       }
       const restore = button("恢复本页", () => askConfirm(
-        `恢复第 ${page.page} 页至版本 ${target}？仅恢复本页内容与“已校订”标记，不影响其他页和目录；会生成新的版本。`,
+        `将第 ${page.page} 页的内容和复核标记恢复至版本 ${target}？将生成新版本。`,
         "确认恢复本页", () => performRestore(target, page.page)), "btn plain");
       restore.disabled = state.busy;
       bar.append(restore);

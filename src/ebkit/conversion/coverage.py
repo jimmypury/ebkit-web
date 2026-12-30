@@ -591,7 +591,10 @@ def _remaining_pieces(row, row_box, removals, original):
             right = max(left + 1.0, rx0 + rw * end / length)
         if right <= left:
             continue
-        output.append(dict(row, text=text, box=[round(left, 2), round(ry0, 2),
+        # The original candidate and character offsets belong to the untrimmed line.
+        piece = {k: v for k, v in row.items() if k not in ('candidate', 'candidate_engine',
+                                                            'original_text', 'characters')}
+        output.append(dict(piece, text=text, box=[round(left, 2), round(ry0, 2),
                                                  round(min(right, rx1), 2), round(ry1, 2)]))
     return output
 

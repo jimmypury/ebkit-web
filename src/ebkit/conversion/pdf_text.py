@@ -297,6 +297,19 @@ def _is_margin(item):
     return bool(item.get('margin')) or item.get('source') in ('header', 'footer', 'page_number')
 
 
+def _layout_cell(box, text, font):
+    """Keep identifiers and numeric values searchable across tall merged cells."""
+    lines = text.split('\n')
+    factor = font.ascender - font.descender
+    width = max(font.text_length(line, fontsize=1) for line in lines)
+    size = min(box.height * .88 / (factor * len(lines)), box.width * .95 / max(.01, width), 400)
+    if size < 1:
+        return _layout_block(box, text, font)
+    y = (box.y0 + box.y1 - len(lines) * factor * size) / 2 + font.ascender * size
+    return [(box.x0 + .025 * box.width, y + i * factor * size, line, size)
+            for i, line in enumerate(lines) if line.strip()]
+
+
 def _plan_lines(items, inline, rect, font):
     output = []
     unsupported = 0
@@ -331,8 +344,27 @@ def _plan_lines(items, inline, rect, font):
         box = box & rect
         if box.is_empty:
             raise HiddenTextError('文字块位于页面之外，无法写入隐藏文字层')
-        output.extend(_layout_block(box, text, font))
+        layout = _layout_cell if kind == 'cell' else _layout_block
+        output.extend(layout(box, text, font))
     return output, unsupported, explicit_delete
+
+
+def _with_table_cells(items):
+    """Use explicitly edited table geometry for searchable cells on pure scans."""
+    from .table_export import placed_cells
+
+    for item in items:
+        if (item.get('kind') != 'table' or not item.get('grid') or not item.get('rows')
+                or item.get('excluded') or not any(c['text'].strip() for row in item['rows'] for c in row)):
+            yield item
+            continue
+        left, top, right, bottom = item['box']
+        x = [left + pos * (right - left) / 1000 for pos in item['grid']['x']]
+        y = [top + pos * (bottom - top) / 1000 for pos in item['grid']['y']]
+        for r, c, cell in placed_cells(item['rows'], len(x) - 1):
+            if cell['text'].strip():
+                yield dict(kind='cell', text=cell['text'],
+                           box=[x[c], y[r], x[c + cell['colspan']], y[r + cell['rowspan']]])
 
 
 def _with_visual_text(page, items):
@@ -420,7 +452,9 @@ def rebuild_hidden_text(doc, page, items, inline, *, page_no=None, report=None, 
             result = dict(status='skipped', page=number,
                           reason='未检测到占主体的扫描图像，无法确认是纯扫描页')
         else:
-            lines, unsupported, explicit_delete = _plan_lines(_with_visual_text(page, items), inline, page.rect, font)
+            content_items = list(_with_table_cells(items))
+            lines, unsupported, explicit_delete = _plan_lines(
+                _with_visual_text(page, content_items), inline, page.rect, font)
             expected = _normalize(''.join(line[2] for line in lines))
             has_old = bool(content or hidden)
             if not lines and not has_old:

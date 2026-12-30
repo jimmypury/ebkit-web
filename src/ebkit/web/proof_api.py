@@ -15,6 +15,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ebkit.conversion.models import ModelError
 from .batch import mount_batch
+from .editor_api import mount_editors
 from .history import mount_history
 from .proof_store import ProofStore, check, string, validate_box
 from .quality import mount_quality
@@ -33,6 +34,15 @@ def _worker(tx, output, action, arg):
         elif action == 'formula':
             from ebkit.conversion.formula import preview_formula
             tx.send(('done', preview_formula(output, *arg)))
+        elif action in ('table', 'preprocess'):
+            if action == 'table':
+                from ebkit.conversion.table_grid import analyze as process_editor
+            else:
+                from ebkit.conversion.preprocess import preview as process_editor
+            try:
+                tx.send(('done', process_editor(output, *arg)))
+            except ValueError as error:
+                tx.send(('invalid', str(error)))
         else:
             result = load_page(output, arg, action == 'image')
             tx.send(('done', result if action == 'image' else None))
@@ -63,6 +73,8 @@ def _process(output, action, arg, *, progress=None, closing=None):
                 return msg[1]
             if msg[0] == 'ocr_error':
                 raise HTTPException(422, msg[1])
+            if msg[0] == 'invalid':
+                raise HTTPException(400, msg[1])
             if msg[0] == 'failed':
                 raise RuntimeError(f'校订处理失败（{msg[1]}），请检查页面和校订内容')
             last = time.monotonic()
@@ -260,4 +272,5 @@ def mount_proof(app, jobs, static, files, read_json, settings):
     mount_history(app, root, jobs, store, read_json)
     mount_batch(app, root, jobs, store, read_json)
     mount_quality(app, root, jobs, store, read_json)
+    mount_editors(app, root, jobs, store, reading_page, _process, settings, read_json)
     return busy

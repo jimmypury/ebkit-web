@@ -517,7 +517,8 @@ def test_crop_uses_the_same_hybrid_policy(monkeypatch):
     assert result['mode'] == 'ocr' and result['requested'] == 'hybrid'
     assert result['engine'] == 'glm-ocr' and result['upgraded'] is True
     assert result['text'] == 'Chapter 1 Morning the long riyer valley'
-    assert result['warning'] == '' and '风险差异' in result['reason']
+    assert result['needs_review'] is True and '风险差异' in result['warning']
+    assert '风险差异' in result['reason'] and result['alignment_status'] == 'conflict'
 
     calls = len(case.calls)
     high = ocr.Reader({'ocr': {'engine': 'hybrid'}}, rapid_provider(('Chapter 1 Morning', 0.99)))
