@@ -49,10 +49,11 @@ def ocr_key(engine, config):
     policy = config.get('ocr', {})
     specialist = engine
     policy_version = None
-    if engine == 'hybrid':
+    if engine == 'hybrid' or engine in ocr_model.BUNDLES:
         from .ocr import HYBRID_POLICY_VERSION, hybrid_engine
         policy_version = HYBRID_POLICY_VERSION
-        specialist = hybrid_engine()
+        if engine == 'hybrid':
+            specialist = hybrid_engine()
     model = ocr_model.BUNDLES.get(specialist)
     return digest([engine, policy_version, policy.get('fallback', True), _version('rapidocr-onnxruntime'),
                    _route(config.get('vision', {})) if engine == 'remote' else None,

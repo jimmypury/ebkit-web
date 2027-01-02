@@ -100,3 +100,137 @@ def test_all_conflicts_retained_without_page_text_in_report(monkeypatch):
         assert event['uncertain'] == len(event['uncertain_items']) == 25
         assert all(r['candidate'] == transcript[i] for i, r in enumerate(out[:25]))
         assert 'valley' not in json.dumps(reader.report())
+
+
+@pytest.mark.parametrize('engine', ['glm-ocr', 'deepseek-ocr-2', 'hybrid'])
+@pytest.mark.parametrize(('old', 'new', 'expected'), [
+    ('The infusion rate is 10 mg per mL for adults.', 'The infusion rate is 10 mg per L for adults.', 'unit_conflict'),
+    ('The measured yield was 10 mg kg-1 in the sample.', 'The measured yield was 10 mg L-1 in the sample.', 'unit_conflict'),
+    ('The condition x != 5 holds for every sample.', 'The condition x = 5 holds for every sample.', 'digit_conflict'),
+    ('每一组的温度变化方向均为A → B。', '每一组的温度变化方向均为A ← B。', 'digit_conflict'),
+    ('请仔细核对参考手册第782页的数据。', '请仔细核对参考手册第783页的数据。', 'digit_conflict'),
+    ('The sample weighs 10 mg.', 'The sample weighs 10 kg.', 'unit_conflict'),
+])
+def test_specialist_risk_reaches_quality_without_exposing_transcripts(monkeypatch, engine, old, new, expected):
+    import fitz
+    from ebkit.conversion.document import page_snapshot
+    from ebkit.web.quality import build_report
+    from tests.integration.test_quality import blk, modern_report
+
+    specialist = 'glm-ocr' if engine == 'hybrid' else engine
+    model = Specialist(monkeypatch, specialist)
+    model.transcript = f'The beginning\n{new}\nThe end'
+    base = rows(('The beginning', .99), (old, .65 if engine == 'hybrid' else .99), ('The end', .99))
+    with ocr.Reader({'ocr': {'engine': engine}}, rapid_provider(*base)) as reader, fitz.open() as doc:
+        out = reader.page(b'img', 500, 500, 1, [])
+        report = modern_report(1, **reader.report())
+        event = report['ocr_details'][0]
+        assert event['matched_lines'] == 2 and event['alignment_status'] == 'conflict'
+        assert report['ocr_summary']['alignment'] == dict(anchor_lines=3, matched_lines=2, auto_corrected_lines=0)
+        assert report['ocr_summary']['uncertain_pages'] == [1]
+        blocks = [blk(f'p1-b{i}', text=r['text'], box=r['box'], source='ocr') for i, r in enumerate(out, 1)]
+        snapshot = page_snapshot(doc.new_page(), blocks, {}, [], out)
+        line = snapshot['lines'][1]
+        assert line['text'] == line['original_text'] == old and line['candidate'] == new
+        assert line['candidate_engine'] == specialist and line['engine'] == 'rapidocr'
+        assert expected in line['flags'] and 'auto_corrected' not in line['flags']
+        quality = build_report(1, report, dict(title='test', toc=report['outline']), {1: snapshot}, [])
+        suspect = [i for i in quality['items'] if i.get('category') == 'confidence']
+        assert len(suspect) == 1 and suspect[0]['line_id'] == 'p1-l2'
+        assert suspect[0]['review_status'] == 'pending' and suspect[0]['evidence']['has_candidate']
+        assert ('混合识别' if engine == 'hybrid' else ocr.NAMES[engine]) in suspect[0]['title']
+        assert new not in json.dumps([report, quality], ensure_ascii=False)
+
+
+@pytest.mark.parametrize('engine', ['deepseek-ocr-2', 'glm-ocr'])
+def test_explicit_specialist_insufficient_alignment_conflict_and_next_page(monkeypatch, engine):
+    model = Specialist(monkeypatch, engine)
+    base = rows(('The long riyer valley', .64), ('Book 782', .99),
+                *((f'Paragraph number {i}', .98) for i in range(8)))
+    model.transcript = 'The long river valley\nBook 783'
+    with ocr.Reader({'ocr': {'engine': engine}}, rapid_provider(*base)) as reader:
+        output = reader.page(b'img', 500, 500, 1, [])
+        assert [row['text'] for row in output] == [row['text'] for row in base]
+        event = reader.events[0]
+        assert event['alignment_status'] == 'unreliable' and event['fallback']
+        assert event['matched_lines'] == 1 and event['anchor_lines'] == 10
+        assert event['engine'] == 'rapidocr' and event['auto_corrected_lines'] == 0
+        assert output[1]['candidate'] == 'Book 783' and 'digit_conflict' in output[1]['flags']
+        assert 'unmatched' in output[-1]['flags'] and not reader.disabled
+        model.transcript = '\n'.join(row['text'].replace('riyer', 'river') for row in base)
+        second = reader.page(b'img', 500, 500, 2, [])
+        assert second[0]['text'] == 'The long river valley' and second[0]['flags'] == ['auto_corrected']
+        assert reader.report()['ocr_summary']['fallback_pages'] == [1]
+    model.transcript = 'Book 783'
+    with ocr.Reader({'ocr': {'engine': engine}}, rapid_provider(('Book 782', .99))) as reader:
+        item, = reader.page(b'img', 500, 500, 1, [])
+        assert item['text'] == 'Book 782' and item['candidate'] == 'Book 783'
+        assert item['flags'] == ['digit_conflict']
+    with ocr.Reader({'ocr': {'engine': engine, 'fallback': False}}, rapid_provider(*base)) as reader:
+        with pytest.raises(ocr.ModelError, match='第 1 页.*未允许回退'):
+            reader.page(b'img', 500, 500, 1, [])
+
+
+def test_explicit_partial_alignment_and_extra_transcript_are_reviewable(monkeypatch):
+    from ebkit.web.quality import build_report
+    from tests.integration.test_quality import modern_report
+
+    model = Specialist(monkeypatch, 'glm-ocr')
+    base = rows(('First line', .99), ('Second line', .98))
+    with ocr.Reader({'ocr': {'engine': 'glm-ocr'}}, rapid_provider(*base)) as reader:
+        model.transcript = 'First line'
+        found = reader.page(b'img', 500, 500, 1, [])
+        assert found[1]['flags'] == ['unmatched']
+        model.transcript = 'First line\nSecond line\nThird line'
+        reader.page(b'img', 500, 500, 2, [])
+        report = modern_report(2, **reader.report())
+        assert all(e['alignment_status'] == 'partial' for e in reader.events)
+        assert report['ocr_summary']['uncertain_pages'] == [1, 2]
+        quality = build_report(2, report, dict(title='test', toc=report['outline']), {}, [1, 2])
+        assert any(i['page'] == 1 and 'GLM-OCR' in i['title'] for i in quality['items'])
+        assert any(i['page'] == 2 and '未定位' in i['title'] for i in quality['items'])
+
+
+def test_policy_version_invalidates_only_local_specialist_checkpoints(monkeypatch):
+    from ebkit.conversion.checkpoints import ocr_key
+
+    Specialist(monkeypatch, 'glm-ocr')
+    before = {name: ocr_key(name, {}) for name in ocr.NAMES}
+    monkeypatch.setattr(ocr, 'HYBRID_POLICY_VERSION', ocr.HYBRID_POLICY_VERSION - 1)
+    assert {name for name in ocr.NAMES if ocr_key(name, {}) != before[name]} == {
+        'hybrid', 'glm-ocr', 'deepseek-ocr-2'}
+
+
+def test_rejected_number_survives_checkpoint_but_never_enters_pdf_or_epub(tmp_path, monkeypatch):
+    from zipfile import ZipFile
+
+    import fitz
+    from ebkit.conversion import pipeline
+    from tests.integration.test_hybrid_ocr import RapidStub, scanned_zip
+
+    provider = Specialist(monkeypatch, 'deepseek-ocr-2')
+    sentence = 'The river flows through the valley.'
+    provider.transcript = f'Book 783\n{sentence}'
+    rapid = RapidStub(rows(('Book 782', .99), (sentence, .98)))
+    monkeypatch.setattr(pipeline, 'LocalReader', lambda: rapid)
+    source = tmp_path / 'sample.zip'
+    scanned_zip(source, 'Book 782')
+    for cached in (False, True):
+        dest = tmp_path / ('retry' if cached else 'first')
+        dest.mkdir()
+        report = pipeline.convert(source, dest, source.name, {'ocr': {'engine': 'deepseek-ocr-2'}},
+                                  lambda *_: None, layout_engine='rules', checkpoint_dir=tmp_path / 'cache')
+        assert bool(report['ocr_details'][0].get('cached')) == cached
+        assert report['ocr_summary']['uncertain_pages'] == [1]
+        assert 'Book 783' not in json.dumps(report)
+        snapshot = json.loads((dest / 'semantic/1.json').read_bytes())
+        line = snapshot['lines'][0]
+        assert line['text'] == 'Book 782' and line['candidate'] == 'Book 783'
+        assert line['flags'] == ['digit_conflict']
+        with fitz.open(dest / 'book.pdf') as pdf:
+            text = pdf[0].get_text()
+            assert '782' in text and '783' not in text
+        with ZipFile(dest / 'book.epub') as book:
+            body = b''.join(book.read(name) for name in book.namelist() if name.startswith('OEBPS/text/'))
+            assert b'782' in body and b'783' not in body
+    assert provider.calls == ['deepseek-ocr-2'] and rapid.calls == 1

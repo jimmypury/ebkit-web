@@ -107,14 +107,18 @@ def test_pending_backup_notice_clean_undo_and_validation_pause(editor):
     page = editor
     page.locator('#autosave').uncheck()
     ident = urlsplit(page.url).path.split('/')[2]
-    pending_key = f'ebkit.proof.pending.v1:{ident}'
+    prefix = f'ebkit.proof.pending.v2:{ident}:1:'
+
+    def local_drafts():
+        return page.evaluate('prefix => Object.keys(localStorage).filter(k => k.startsWith(prefix))'
+                             '.map(k => JSON.parse(localStorage.getItem(k)))', prefix)
     area = page.locator('#blocks textarea').first
     original = area.input_value()
     area.click()
     area.press('End')
     page.keyboard.type(' 本地未同步')
     page.wait_for_timeout(600)
-    assert page.evaluate('key => JSON.parse(localStorage.getItem(key)).page', pending_key) == 1
+    assert [item['page'] for item in local_drafts()] == [1]
 
     # Reloading prefers the server's latest save and clearly reports unsynced local edits.
     page.reload()
@@ -131,7 +135,7 @@ def test_pending_backup_notice_clean_undo_and_validation_pause(editor):
     page.click('#undo')
     page.wait_for_selector('#state:not(.dirty)')
     assert area.input_value() == original
-    assert page.evaluate('key => localStorage.getItem(key)', pending_key) is None
+    assert local_drafts() == []
     page.reload()
     page.wait_for_selector('#paper:not([hidden])')
     assert page.locator('#notice').is_hidden()
@@ -148,7 +152,7 @@ def test_pending_backup_notice_clean_undo_and_validation_pause(editor):
     page.click('#notice-action')
     page.click('#save')
     page.wait_for_selector('#state:not(.dirty)')
-    assert page.evaluate('key => localStorage.getItem(key)', pending_key) is None
+    assert local_drafts() == []
     page.reload()
     page.wait_for_selector('#paper:not([hidden])')
     assert page.locator('#notice').is_hidden()

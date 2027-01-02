@@ -84,9 +84,13 @@ def test_real_page_anchors_and_crop_take_different_paths(monkeypatch):
     monkeypatch.setattr(ocr_model, 'LocalTranscriber', lambda k: lambda img: 'Hello\nYear 2028')
     reader = ocr.Reader({'ocr':{'engine':'glm-ocr'}},lambda *_:anchors)
     result = reader.page(b'',300,200,3,[])
-    assert result == [dict(anchors[0], text='Hello', original_text='HELLO', candidate='Hello',
-                           engine='glm-ocr', candidate_engine='glm-ocr', flags=['auto_corrected']),
-                      anchors[1]]
+    # Missing confidence does not authorize an automatic rewrite. Keep both
+    # alternatives for review, including the rejected number in the second row.
+    assert result == [dict(anchors[0], original_text='HELLO', candidate='Hello',
+                           engine='rapidocr', candidate_engine='glm-ocr', flags=['unscored_diff']),
+                      dict(anchors[1], original_text='Year 2024', candidate='Year 2028',
+                           engine='rapidocr', candidate_engine='glm-ocr', flags=['digit_conflict'])]
+    assert reader.events[0]['uncertain'] == 2
     assert reader.events[0]['matched_lines']==1 and reader.events[0]['anchor_lines']==2
     assert reader.crop(b'',300,200)['text']=='Hello\nYear 2028'
     assert reader.report()['ocr_summary']['used']=={'glm-ocr':1}

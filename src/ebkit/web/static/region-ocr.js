@@ -114,7 +114,7 @@ function createRegionOcr({api, lookup, notify, accept}) {
 
   function showDetails() {
     engine.disabled = delay.disabled = !enabled.checked;
-    details.textContent = enabled.checked ? "仅在本机识别，远程引擎改用 RapidOCR。手工校文、图表和行内标记不会被覆盖。" :
+    details.textContent = enabled.checked ? "仅在本机识别。已有文字仅显示候选，确认后才替换。" :
       "仍可手动按框取字。";
   }
   button.onclick = async () => {

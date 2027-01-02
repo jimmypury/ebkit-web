@@ -23,8 +23,8 @@ NAMES = {'rapidocr': 'RapidOCR', 'hybrid': '智能混合', 'deepseek-ocr-2': 'De
          'glm-ocr': 'GLM-OCR', 'remote': '远程多模态 LLM'}
 # Hybrid prefers the smaller and faster bundle when both specialist engines are installed.
 HYBRID_ORDER = ('glm-ocr', 'deepseek-ocr-2')
-# Bump whenever hybrid thresholds or its conflict policy change; checkpoints key on it.
-HYBRID_POLICY_VERSION = 2
+# All local specialist paths share the same alignment and replacement policy.
+HYBRID_POLICY_VERSION = 3
 # RapidOCR rows below this confidence trigger a specialist review in hybrid mode.
 LOW_CONFIDENCE = 0.80
 # At least one base line needs this many normalized characters before alignment is attempted.
@@ -188,6 +188,7 @@ def _decide(base, alignment, specialist, event):
     aligned, matched = alignment
     details = getattr(alignment, 'details', None)
     reliable = matched > 0 and matched * 2 >= len(base)
+    explicit = event.get('requested') == specialist
     rows = [dict(row) for row in base]
     items = []
     corrected = rejected = unmatched = exact = 0
@@ -201,7 +202,7 @@ def _decide(base, alignment, specialist, event):
             candidate = None
         if not candidate:
             unmatched += 1
-            if reliable and (_low(old) or _low_chars(old) or _suspicious(before)):
+            if explicit or (reliable and (_low(old) or _low_chars(old) or _suspicious(before))):
                 _mark(row, original=before, candidate=None, candidate_engine=None,
                       engine='rapidocr', flags=['unmatched'])
                 items.append(_uncertain_item('unmatched', index, old))
@@ -213,10 +214,14 @@ def _decide(base, alignment, specialist, event):
         if _suspicious(candidate):
             flags.append('suspicious_candidate')
         if not flags and not reliable:
-            # Do not offer an unverified replacement on an unalignable page.
+            # Never bind a speculative transcription to a page with poor alignment.
+            if explicit:
+                _mark(row, original=before, candidate=None, candidate_engine=None,
+                      engine='rapidocr', flags=['unmatched'])
+                items.append(_uncertain_item('unmatched', index, old))
             continue
         if not flags and not (_low(old) or _suspicious(before)):
-            flags.append('high_confidence_diff')
+            flags.append('unscored_diff' if _confidence(old) is None else 'high_confidence_diff')
         if flags:
             rejected += 1
             items.append(_uncertain_item(flags[0], index, old))
@@ -226,7 +231,8 @@ def _decide(base, alignment, specialist, event):
         _mark(row, original=before, candidate=candidate, candidate_engine=specialist,
               engine='rapidocr' if flags else specialist, flags=flags or ['auto_corrected'])
     extra = details.extra_lines if details else 0
-    event.update(matched_lines=matched, exact_lines=exact, rejected_lines=rejected,
+    event.update(specialist=specialist, anchor_lines=len(base), matched_lines=matched,
+                 exact_lines=exact, rejected_lines=rejected,
                  unmatched_lines=unmatched, extra_lines=extra, auto_corrected_lines=corrected,
                  uncertain=len(items), uncertain_items=items, upgraded=bool(corrected))
     if not reliable:
@@ -239,6 +245,16 @@ def _decide(base, alignment, specialist, event):
         event['alignment_status'] = 'corrected'
     else:
         event['alignment_status'] = 'exact'
+    notes = []
+    if not reliable:
+        notes.append('专用转录与原页行框可靠匹配不足' if matched else '转录内容与原页行框不匹配')
+    if corrected:
+        notes.append(f'已替换 {corrected} 行低分或异常文字')
+    if items:
+        notes.append(f'{len(items)} 处风险差异保留基础文字，请复核')
+    if matched < len(base) or extra:
+        notes.append(f'可靠匹配 {matched}/{len(base)} 行，另有 {extra} 行转录未定位')
+    event['reason'] = '，'.join(notes) if notes else '专用模型复核一致，保留基础文字'
     return rows
 
 
@@ -338,18 +354,12 @@ class Reader:
                     _base_stats(event, anchors)
                     if anchors:
                         alignment = align_text(self.transcribe(image), anchors)
-                        rows, matched = alignment
-                        for row, anchor in zip(rows, anchors):
-                            if row['text'] != anchor['text']:
-                                _mark(row, original=anchor['text'], candidate=row['text'],
-                                      candidate_engine=self.engine, engine=self.engine,
-                                      flags=['auto_corrected'])
+                        rows = _decide(anchors, alignment, self.engine, event)
                         self._note_local(event)
-                        event['matched_lines'] = matched
-                        event['anchor_lines'] = len(anchors)
-                        if not matched:
+                        if event['alignment_status'] == 'unreliable':
+                            # Fallback must retain rejected candidates and their original boxes.
+                            anchors = rows
                             rows = None
-                            event['reason'] = '转录内容与原页行框不匹配'
                     else:
                         event.update(attempted=False, reason='未检测到可靠行框，跳过专用转录')
                 if not rows:
@@ -446,20 +456,11 @@ class Reader:
             return self._hybrid_failure(event, base, specialist, page_no, warnings, error)
         rows = _decide(base, align_text(transcript, base), specialist, event)
         if event['alignment_status'] == 'unreliable':
-            reason = '专用转录与原页行框可靠匹配不足' if event['matched_lines'] else '转录内容与原页行框不匹配'
             return self._hybrid_failure(event, rows, specialist, page_no, warnings,
-                                        ModelError(reason), disable=False,
+                                        ModelError(event['reason']), disable=False,
                                         uncertain='unreliable_alignment' if not event['uncertain'] else None)
-        notes = []
-        if event['upgraded']:
-            notes.append(f"已替换 {event['auto_corrected_lines']} 行低分或异常文字")
-        if event['uncertain']:
-            notes.append(f"{event['uncertain']} 处风险差异保留基础文字，请复核")
-        if event['matched_lines'] < len(base) or event['extra_lines']:
-            notes.append(f"可靠匹配 {event['matched_lines']}/{len(base)} 行，另有 {event['extra_lines']} 行转录未定位")
         event.update(engine=specialist if event['upgraded'] else 'rapidocr',
-                     hybrid_outcome='upgraded' if event['upgraded'] else 'reviewed',
-                     reason='，'.join(notes) if notes else '专用模型复核一致，保留基础文字')
+                     hybrid_outcome='upgraded' if event['upgraded'] else 'reviewed')
         return rows
 
     def _hybrid_crop(self, image, width, height, join_text):
@@ -521,8 +522,12 @@ class Reader:
             low_confidence_pages=[event.get('page') for event in events if event.get('low_confidence')],
             suspicious_pages=[event.get('page') for event in events if event.get('suspicious')],
             upgraded_pages=[event.get('page') for event in events if event.get('upgraded')],
-            uncertain_pages=[event.get('page') for event in events if event.get('uncertain')],
+            uncertain_pages=[event.get('page') for event in events if event.get('uncertain') or event.get('extra_lines')],
             hybrid=None)
+        aligned = [ev for ev in events if ev.get('alignment_status')]
+        if aligned:
+            summary['alignment'] = {field: sum(ev.get(field, 0) for ev in aligned)
+                                    for field in ('anchor_lines', 'matched_lines', 'auto_corrected_lines')}
         if self.engine == 'hybrid':
             def pages(*outcomes):
                 return [event.get('page') for event in events

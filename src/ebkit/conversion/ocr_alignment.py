@@ -28,9 +28,26 @@ MAX_PAIRS = 120_000
 # Numbers and symbols whose exact sequence must be preserved. Units are checked
 # separately because they need original spacing and Chinese/English vocabulary.
 _NUMBER = r'\d+(?:[.,]\d+)*'
-_SIGNIFICANT = re.compile(
-    _NUMBER + r'|[+\-−±×÷=*/<>%‰‱°$€£¥₹₩₽฿₫₪₺₴₦₱₡₲₵₸₼₾:=∶⁄≤≥≠≈∞√^′″]'
-)
+
+
+def _operator_pattern():
+    # Allow spaces introduced by rejoining lines. A leading ! in !ready or
+    # !(x > 0) is logical negation, a trailing one in ordinary prose is not.
+    forms = ('!==', '===', '<=>', '!=', '==', '<=', '>=', '<>', ':=',
+             '+=', '-=', '*=', '/=', '=>', '->', '<-', '++', '--', '&&',
+             '||', '!~', '!≈', '!≡')
+    multi = '|'.join(r'\s*'.join(re.escape(ch) for ch in form)
+                     for form in sorted(forms, key=len, reverse=True))
+    symbols = (
+        r'+\-−±∓×÷=*/<>%‰‱°^√∞~¬:∶⁄′″&|'
+        r'$€£¥₹₩₽฿₫₪₺₴₦₱₡₲₵₸₼₾'
+        r'\u2190-\u21ff\u2794-\u27bf\u27f0-\u27ff\u2900-\u297f\u2b00-\u2bff'
+        r'\u2200-\u22ff\u2a00-\u2aff'
+    )
+    return r'(?:' + multi + r'|(?<!\w)!(?=[\w(])|[' + symbols + r'])'
+
+
+_SIGNIFICANT = re.compile(_NUMBER + '|' + _operator_pattern())
 
 # A frequently observed RapidOCR error is "B00k". Never change a standalone 0,
 # a decimal or a digit at the end of an identifier on this evidence.
@@ -102,6 +119,7 @@ def _alternation(values):
 
 
 _HAN_NUMBER = re.compile(r'[零〇一二两三四五六七八九十百千万亿壹贰叁肆伍陆柒捌玖拾佰仟萬億]+')
+_TOKEN = re.compile(_SIGNIFICANT.pattern + '|' + _HAN_NUMBER.pattern)
 _QUANTITY = re.compile(_NUMBER + '|' + _HAN_NUMBER.pattern)
 _UNIT_EN_AT = re.compile('(?:' + _alternation(_UNITS_EN) + r')(?![A-Za-z])', re.IGNORECASE)
 _UNIT_ZH_AT = re.compile('(?:' + _alternation(_UNITS_ZH) + ')')
@@ -109,6 +127,8 @@ _CURRENCY_RE = re.compile(
     r'(?<![a-z])(?:' + _alternation(_CURRENCY_EN) + r')(?![a-z])|(?:'
     + _alternation(_CURRENCY_ZH) + r')', re.IGNORECASE
 )
+_PER_RE = re.compile(r'per(?![A-Za-z])', re.IGNORECASE)
+_EXPONENT_RE = re.compile(r'(?:\^\s*[+\-−]?\d+|[+\-−]\d+|\d+)')
 
 
 @dataclass(frozen=True)
@@ -189,87 +209,151 @@ def _spelled(text, *, anchor=False):
     return value
 
 
-def _unit_matches(value):
-    """Return ``(start, end, token)`` unit spans after numbers and currency tokens."""
-    found = []
+def _canonical_unit(text):
+    compact = text.replace(' ', '')
+    # Long alphabetic unit words are case-insensitive; short symbols are kept
+    # exact so mW/MW, mA/MA and MB/Mb remain distinct.
+    if len(compact) >= 5 and compact.isalpha():
+        return text.casefold()
+    return text
+
+
+def _unit_at(value, pos):
+    if pos >= len(value):
+        return None
+    return _UNIT_EN_AT.match(value, pos) or _UNIT_ZH_AT.match(value, pos)
+
+
+def _connector_at(value, pos):
+    """Return ``(end, marker)`` for a connector between compound units."""
+    if pos >= len(value):
+        return None
+    ch = value[pos]
+    if ch in '/⁄每':
+        return pos + 1, '/'
+    if ch in '·⋅•∙・':
+        return pos + 1, '·'
+    match = _PER_RE.match(value, pos)
+    return (match.end(), '/') if match else None
+
+
+def _unit_entries(value):
+    """Return ``(start, end, token, is_unit)`` entries in reading order.
+
+    ``is_unit`` is true for measurement/currency tokens and false for relation
+    markers between compound units (``/``, ``per``, ``每``, middle dots and
+    juxtaposition). Exponents are skipped while scanning so later units in a
+    compound expression are still found, but stay available as significant
+    symbols for conflict checks.
+    """
+    entries = []
+    last_end = 0
     for match in _QUANTITY.finditer(value):
-        if found and match.start() < found[-1][1]:
+        if match.start() < last_end:
             continue  # 千 in 10千克 is part of the unit, not a second quantity.
         pos = match.end()
+        first = True
         while pos < len(value):
+            gap_start = pos
             while pos < len(value) and value[pos].isspace():
                 pos += 1
-            token = _UNIT_EN_AT.match(value, pos) or _UNIT_ZH_AT.match(value, pos)
+            if not first:
+                connector = _connector_at(value, pos)
+                if connector:
+                    pos, marker = connector
+                    while pos < len(value) and value[pos].isspace():
+                        pos += 1
+                elif pos > gap_start:
+                    marker = '·'
+                else:
+                    break
+            token = _unit_at(value, pos)
             if not token:
                 break
-            text = token.group()
-            # Long alphabetic unit words are case-insensitive; short symbols are
-            # kept exact so mW/MW, mA/MA and MB/Mb remain distinct.
-            if len(text) >= 5 and text.isalpha():
-                text = text.casefold()
-            found.append((token.start(), token.end(), text))
-            pos = token.end()
-            while pos < len(value) and value[pos].isspace():
-                pos += 1
-            if pos >= len(value) or value[pos] not in '/⁄·每':
-                break
-            pos += 1
+            if not first:
+                entries.append((gap_start, pos, marker, False))
+            entries.append((token.start(), token.end(), _canonical_unit(token.group()), True))
+            first = False
+            last_end = pos = token.end()
+            exponent = _EXPONENT_RE.match(value, pos)
+            if exponent:
+                pos = exponent.end()
+    occupied = [(start, end) for start, end, _, _ in entries]
     for match in _CURRENCY_RE.finditer(value):
         start, end = match.span()
-        if not any(start < other_end and other_start < end for other_start, other_end, _ in found):
-            found.append((start, end, match.group()))
-    found.sort()
-    return found
-
-
-@lru_cache(maxsize=4096)
-def _quantities(value, anchor):
-    text = _spelled(value, anchor=anchor)
-    units = _unit_matches(text)
-    numbers = [match.group() for match in (*_SIGNIFICANT.finditer(text), *_HAN_NUMBER.finditer(text))
-               if not any(match.start() < end and start < match.end() for start, end, _ in units)]
-    return numbers, [token for _, _, token in units]
-
-
-@lru_cache(maxsize=4096)
-def _skeleton_cached(value, anchor):
-    text = _spelled(value, anchor=anchor)
-    units = _unit_matches(text)
-    spans = [(start, end, '§') for start, end, _ in units]
-    for match in (*_SIGNIFICANT.finditer(text), *_HAN_NUMBER.finditer(text)):
-        start, end = match.span()
-        if any(start < unit_end and unit_start < end for unit_start, unit_end, _ in units):
+        if any(start < other_end and other_start < end
+               for other_start, other_end in occupied):
             continue
-        spans.append((start, end, '#'))
+        entries.append((start, end, match.group(), True))
+        occupied.append((start, end))
+    entries.sort(key=lambda item: item[0])
+    return entries
+
+
+@dataclass(frozen=True)
+class _Signature:
+    tokens: tuple[str, ...]
+    numbers: tuple[str, ...]
+    operators: tuple[str, ...]
+    units: tuple[str, ...]
+    unit_positions: tuple[int, ...]
+    skeleton: str
+
+
+@lru_cache(maxsize=4096)
+def _analysis(value, anchor):
+    """Parse once for conflict checks and for pairing rejected candidates."""
+    text = _spelled(value, anchor=anchor)
+    entries = _unit_entries(text)
+    # A unit such as 千克 can itself contain a numeral. Compound connectors
+    # (mg/mL, mg per mL) belong to units and should not be counted twice.
+    spans = [(start, end, '§' if is_unit else '', token) for start, end, token, is_unit in entries]
+    index = 0
+    for match in _TOKEN.finditer(text):
+        start, end = match.span()
+        while index < len(entries) and entries[index][1] <= start:
+            index += 1
+        if index < len(entries) and entries[index][0] < end:
+            continue
+        spans.append((start, end, '#', ''.join(match.group().split())))
     spans.sort()
     out, pos = [], 0
-    for start, end, mark in spans:
-        if start < pos:
-            continue
+    tokens, numbers, operators, units, positions = [], [], [], [], []
+    for start, end, mark, token in spans:
+        if mark == '#':
+            tokens.append(token)
+            if token[0].isdigit() or _HAN_NUMBER.fullmatch(token):
+                numbers.append(token)
+            else:
+                operators.append(token)
+        else:
+            units.append(token)
+            positions.append(len(tokens))
         out.extend(ch.casefold() for ch in text[pos:start]
                    if unicodedata.category(ch)[0] in 'LM')
         out.append(mark)
         pos = end
     out.extend(ch.casefold() for ch in text[pos:] if unicodedata.category(ch)[0] in 'LM')
-    return ''.join(out)
-
-
-def _skeleton(text, *, anchor=False):
-    return _skeleton_cached(text, anchor)
+    return _Signature(tuple(tokens), tuple(numbers), tuple(operators), tuple(units),
+                      tuple(positions), ''.join(out))
 
 
 def conflict_flags(old, new) -> list[str]:
-    """Reasons a candidate cannot replace a base line (digits/symbols or units)."""
+    """Reasons a candidate cannot replace a base line (digits/symbols or units).
+
+    Raw symbols are checked before the comparison core drops punctuation, so
+    normalization and re-joined lines cannot hide operator or unit changes.
+    """
     if not isinstance(old, str) or not isinstance(new, str):
         return []
     flags = []
     if old == new:
         return []
-    old_numbers, old_units = _quantities(old, True)
-    new_numbers, new_units = _quantities(new, False)
-    if old_numbers != new_numbers:
+    left, right = _analysis(old, True), _analysis(new, False)
+    if left.tokens != right.tokens:
         flags.append('digit_conflict')
-    if old_units != new_units:
+    # Equal digits and units alone do not distinguish m²/s from m/s².
+    if left.units != right.units or (left.tokens == right.tokens and left.unit_positions != right.unit_positions):
         flags.append('unit_conflict')
     return flags
 
@@ -281,6 +365,14 @@ def numeric_conflict(old, new) -> bool:
     (``B00k782`` -> ``Book 782``), never a changed digit, unit or operator.
     """
     return bool(conflict_flags(old, new))
+
+
+def _reliable_conflict(old, new) -> bool:
+    """True when a conflicting pair shares a non-empty number/operator/unit slot."""
+    left, right = _analysis(old, True), _analysis(new, False)
+    return any(a and a == b for a, b in (
+        (left.numbers, right.numbers), (left.operators, right.operators), (left.units, right.units),
+    ))
 
 
 def _source(text):
@@ -432,6 +524,7 @@ def align_text(text: str, anchors: list[dict]) -> tuple[list[dict], int]:
     statuses = ['unmatched'] * m
     candidates: list[str | None] = [None] * m
     consumed_source = set()
+    assigned = []
     while i and j:
         step = steps[i][j]
         if not step:
@@ -457,40 +550,74 @@ def align_text(text: str, anchors: list[dict]) -> tuple[list[dict], int]:
                 candidates[k] = value
                 if conflict_flags(targets[k].text, value):
                     statuses[k] = 'rejected'
+                    assigned.append((k, i, i+size-1))
                     continue
                 result[k]['text'] = value
                 statuses[k] = 'exact' if targets[k].text == value else 'partial'
                 matched += 1
+                assigned.append((k, i, i+size-1))
             for k in range(i, i+size):
                 consumed_source.add(k)
 
     # Rejected differences: unmatched lines that would have matched except for a
-    # number/unit/symbol conflict. Only pair unambiguous groups of equal size in
-    # reading order; uncertain candidates are never forced by position.
+    # number/unit/symbol conflict. A candidate is kept only when the skeleton
+    # correspondence is unique, or (for multi-line groups) mutual unique token
+    # evidence disambiguates it. Uncertain candidates are never forced by position.
     available = [k for k in range(n) if k not in consumed_source]
     target_groups = defaultdict(list)
     for j, target in enumerate(targets):
-        if statuses[j] != 'unmatched' or not _valid(boxes[j]) or not target.core:
+        if not _valid(boxes[j]) or not target.core:
             continue
-        skeleton = _skeleton(target.text, anchor=True)
+        skeleton = _analysis(target.text, True).skeleton
         if len(skeleton) >= 2:
             target_groups[skeleton].append(j)
     source_groups = defaultdict(list)
     for k in available:
-        skeleton = _skeleton(source[k].text)
+        skeleton = _analysis(source[k].text, False).skeleton
         if len(skeleton) >= 2:
             source_groups[skeleton].append(k)
     proposed = []
+    remaining = MAX_PAIRS
     for skeleton, group in target_groups.items():
         sources = source_groups.get(skeleton, ())
-        if not sources or len(sources) != len(group):
+        if not sources:
             continue
-        for j, k in zip(group, sources):
+        unmatched = [j for j in group if statuses[j] == 'unmatched']
+        if not unmatched:
+            continue
+        if len(group) == 1 and len(sources) == 1:
+            j, k = unmatched[0], sources[0]
             if conflict_flags(targets[j].text, source[k].text):
+                proposed.append((j, k))
+            continue
+        if len(group) * len(sources) > remaining:
+            continue
+        remaining -= len(group) * len(sources)
+        target_counts = defaultdict(int)
+        source_counts = defaultdict(int)
+        first_for_target = {}
+        for j in group:
+            for k in sources:
+                if (conflict_flags(targets[j].text, source[k].text)
+                        and _reliable_conflict(targets[j].text, source[k].text)):
+                    target_counts[j] += 1
+                    source_counts[k] += 1
+                    if target_counts[j] == 1:
+                        first_for_target[j] = k
+        for j in unmatched:
+            k = first_for_target.get(j)
+            if k is not None and target_counts[j] == 1 and source_counts[k] == 1:
                 proposed.append((j, k))
     consumed_rejected = set()
     proposed.sort()
-    if all(proposed[t][1] < proposed[t+1][1] for t in range(len(proposed)-1)):
+    ordered = all(proposed[t][1] < proposed[t+1][1] for t in range(len(proposed)-1))
+    if ordered:
+        for j, k in proposed:
+            if any((j < other_j and k >= start) or (j > other_j and k <= end)
+                   for other_j, start, end in assigned):
+                ordered = False
+                break
+    if ordered:
         for j, k in proposed:
             statuses[j] = 'rejected'
             candidates[j] = source[k].text

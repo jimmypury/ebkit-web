@@ -185,7 +185,7 @@
     if (open) url.searchParams.set("quality", "1");
     else url.searchParams.delete("quality");
     const query = url.searchParams.toString();
-    history.replaceState(null, "", `${url.pathname}${query ? `?${query}` : ""}${url.hash}`);
+    history.replaceState(history.state, "", `${url.pathname}${query ? `?${query}` : ""}${url.hash}`);
   }
 
   function closePanel() {

@@ -407,6 +407,11 @@ function jobDetails(job) {
     const used = Object.entries(ocr.used || {}).map(([id, count]) => `${ocrName(id)} ${count} 页`);
     if (ocr.attempted) parts.push(`${ocrName(ocr.engine)} 尝试 ${ocr.attempted} 页`);
     if (used.length) parts.push(`实际使用 ${used.join("、")}`);
+    if (ocr.alignment?.anchor_lines) {
+      const a = ocr.alignment;
+      parts.push(`专用模型匹配 ${a.matched_lines}/${a.anchor_lines} 行，自动改字 ${a.auto_corrected_lines} 行`);
+    }
+    if (ocr.uncertain_pages?.length) parts.push(`识别分歧 ${ocr.uncertain_pages.length} 页，请查看质量检查`);
     const fallback = ocr.fallback_pages || [];
     if (fallback.length && fallback.length <= 5) parts.push(`回退页码 ${fallback.join("、")}`);
   }
@@ -599,7 +604,7 @@ async function runJob(job, action, payload) {
   }
   if (action === "delete") {
     await api(pathFor(job), "DELETE");
-    try { localStorage.removeItem(`ebkit.proof.pending.v1:${job.id}`); } catch { /* Storage disabled. */ }
+    proofBackups.removeBook(job.id);
     version++;
     jobs = jobs.filter(other => other.id !== job.id);
     $("#updates").textContent = `已删除 ${job.name}`;

@@ -93,6 +93,7 @@ OUTLINE_HARD_KEYS = ('忽略', '未能', '无法', '不足', '过少', '未采�
 
 UNCERTAIN_TITLES = {
     'high_confidence_diff': ('混合识别保留基础文字', 'medium'),
+    'unscored_diff': ('无评分行存在分歧', 'medium'),
     'digit_conflict': ('混合识别数字冲突', 'medium'),
     'unit_conflict': ('混合识别单位冲突', 'medium'),
     'suspicious_candidate': ('混合识别字符异常', 'medium'),
@@ -102,6 +103,7 @@ UNCERTAIN_TITLES = {
 }
 UNCERTAIN_REASONS = {
     'high_confidence_diff': '专用模型改动了 {n} 处高可信行，已保守保留基础 OCR 文字；请对照原页核对。',
+    'unscored_diff': '有 {n} 处差异缺少基础识别分数，已保留原文。',
     'digit_conflict': '专用模型与基础 OCR 在 {n} 处数字、单位或运算符上不一致，已保留基础结果；请重点核对。',
     'unit_conflict': '专用模型与基础 OCR 在 {n} 处单位上不一致，已保留基础结果；请重点核对。',
     'suspicious_candidate': '专用模型候选文字在 {n} 处引入了异常字符，已保留基础结果；请对照原页核对。',
@@ -118,6 +120,7 @@ LINE_FLAG_INFO = {
     'digit_conflict': ('confidence', 'medium', '混合识别数字冲突', '数字不一致'),
     'unit_conflict': ('confidence', 'medium', '混合识别单位冲突', '单位不一致'),
     'high_confidence_diff': ('confidence', 'medium', '混合识别保留基础文字', '高分行有分歧'),
+    'unscored_diff': ('confidence', 'medium', '无评分行存在分歧', '无分数'),
     'suspicious_candidate': ('confidence', 'medium', '混合识别字符异常', '候选存疑'),
     'unmatched': ('confidence', 'low', '混合识别对齐不可靠', '未匹配候选'),
     'auto_corrected': ('confidence', 'low', '识别行已自动校正', '已自动校正'),
@@ -125,7 +128,7 @@ LINE_FLAG_INFO = {
 }
 LINE_FLAG_PRIORITY = (
     'suspicious', 'digit_conflict', 'unit_conflict', 'high_confidence_diff', 'suspicious_candidate',
-    'unmatched', 'low_character', 'low_confidence', 'weak_detection', 'auto_corrected',
+    'unscored_diff', 'unmatched', 'low_character', 'low_confidence', 'weak_detection', 'auto_corrected',
 )
 LINE_REVIEW_STATES = ('confirmed', 'corrected', 'ignored')
 LINE_REVIEW_LABELS = {
@@ -133,6 +136,7 @@ LINE_REVIEW_LABELS = {
 }
 #: 旧 OCR 事件中的不确定类别到 v2 行标记的映射。
 UNCERTAIN_FLAG_MAP = {
+    'unscored_diff': 'unscored_diff',
     'digit_conflict': 'digit_conflict',
     'unit_conflict': 'unit_conflict',
     'high_confidence_diff': 'high_confidence_diff',
@@ -538,6 +542,7 @@ def _line_flag_reason(flag, line, low_chars):
         'digit_conflict': '专用模型与基础 OCR 在数字、单位或运算符上不一致，已保留基础结果；请重点核对。',
         'unit_conflict': '专用模型与基础 OCR 在单位上不一致，已保留基础结果；请重点核对。',
         'high_confidence_diff': '专用模型改动了高可信行，已保守保留基础 OCR 文字；请对照原页核对。',
+        'unscored_diff': '识别结果不同且缺少基础分数，已保留原文。',
         'suspicious_candidate': '专用模型候选文字引入了异常字符，已保留基础结果；请对照原页核对。',
         'unmatched': '专用模型结果无法与原页行框可靠对齐，已保留基础结果；请对照原页核对。',
         'auto_corrected': '识别文字经过自动校正，请对照原页确认校正结果。',
@@ -548,6 +553,9 @@ def _line_flag_reason(flag, line, low_chars):
 
 def _check_lines(ctx):
     """按行接入 v2 语义页的可定位疑点，每个疑点行单独成项。"""
+    direct = {ev.get('page'): _engine_label(ev['requested']) for ev in ctx.details or []
+              if isinstance(ev, dict) and type(ev.get('page')) is int
+              and ev.get('requested') in ('glm-ocr', 'deepseek-ocr-2')}
     for page in range(1, ctx.total + 1):
         for line in ctx.lines(page) or []:
             flags = list(line.get('flags') or [])
@@ -563,6 +571,8 @@ def _check_lines(ctx):
                 severity = max((LINE_FLAG_INFO[flag][1] for flag in ordered),
                                key=lambda level: SEVERITY_RANK[level])
                 title = LINE_FLAG_INFO[primary][2]
+                if page in direct:
+                    title = title.replace('混合识别', direct[page] + ' ')
                 reason = ''.join(_sentence(_line_flag_reason(flag, line, low_chars)) for flag in ordered)
             else:
                 category, severity = 'confidence', 'low'
@@ -591,6 +601,9 @@ def _check_lines(ctx):
 
 def _handle_uncertain(ctx, page, kind, count, evidence=None, reason=None):
     title, severity = UNCERTAIN_TITLES[kind]
+    requested = (evidence or {}).get('requested')
+    if requested in ('glm-ocr', 'deepseek-ocr-2'):
+        title = title.replace('混合识别', _engine_label(requested) + ' ')
     ctx.add('confidence', page, title, reason or UNCERTAIN_REASONS[kind].format(n=count), severity, 'ocr',
             sub=f'uncertain:{kind}', evidence=evidence)
 
@@ -604,6 +617,12 @@ def _handle_event(ctx, ev):
     low = ev.get('low_confidence')
     min_conf = _number(ev.get('min_confidence'))
     suspicious = ev.get('suspicious')
+
+    extra = ev.get('extra_lines')
+    if type(extra) is int and extra > 0:
+        ctx.add('confidence', page, '专用模型有未定位的转录',
+                f'有 {extra} 行转录未能对应原图行框，未写入正文，请核对是否漏行。',
+                'medium', 'ocr', sub='unlocated', evidence={'extra_lines': extra})
 
     if type(low) is int and low > 0:
         lowest = f'（最低 {min_conf:.2f}）' if min_conf is not None else ''
@@ -706,6 +725,8 @@ def _handle_event(ctx, ev):
             bucket['unlisted'] = count - len(bucket['items'])
         if ev.get('specialist'):
             bucket['specialist'] = ev.get('specialist')
+        if ev.get('requested') in ('glm-ocr', 'deepseek-ocr-2'):
+            bucket['requested'] = ev['requested']
         _handle_uncertain(ctx, page, kind, count, bucket, reason)
 
     if outcome == 'no_specialist':

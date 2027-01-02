@@ -84,6 +84,11 @@ def test_mixed_delete_partial_failure_and_mobile(mixed):
     p.tap('#bulk-back')
     assert not calls and len(jobs) == 6
     p.evaluate('localStorage.setItem("ebkit.proof.pending.v1:" + "1".padStart(32,"0"), "draft")')
+    for number in (1, 3):
+        p.evaluate('''id => {
+          localStorage.setItem(`ebkit.proof.pending.v2:${id}:1:first`, 'draft');
+          localStorage.setItem(`ebkit.proof.pending.v2:${id}:2:second`, 'draft');
+        }''', task(number)['id'])
     p.tap('[data-bulk=delete]')
     p.tap('#bulk-confirm')
     pw.expect(p.locator('#bulk-status')).to_contain_text('已删除 4 项')
@@ -91,6 +96,8 @@ def test_mixed_delete_partial_failure_and_mobile(mixed):
     assert '正在导出' in p.inner_text('#bulk-issues')
     assert p.locator('.job-check:checked').count() == 2
     assert p.evaluate('localStorage.getItem("ebkit.proof.pending.v1:" + "1".padStart(32,"0"))') is None
+    assert p.evaluate('id => Object.keys(localStorage).filter(k => k.includes(id)).length', task(1)['id']) == 0
+    assert p.evaluate('id => Object.keys(localStorage).filter(k => k.includes(id)).length', task(3)['id']) == 2
     p.tap('[data-bulk=cancel]')
     p.tap('#bulk-confirm')
     pw.expect(p.locator('#bulk-status')).to_contain_text('已请求取消 1 项')

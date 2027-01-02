@@ -77,7 +77,8 @@
   const filters = dialog.querySelectorAll("[data-view]");
   const flagNames = {
     low_confidence: "行分偏低", low_character: "低分字符", suspicious: "疑似乱码",
-    digit_conflict: "数字不一致", unit_conflict: "单位不一致", high_confidence_diff: "高分行有分歧",
+    digit_conflict: "数字或符号不一致", unit_conflict: "单位不一致", high_confidence_diff: "高分行有分歧",
+    unscored_diff: "无评分行有分歧",
     suspicious_candidate: "候选存疑", unmatched: "未匹配候选", auto_corrected: "已自动校正",
     weak_detection: "疑似漏行"
   };

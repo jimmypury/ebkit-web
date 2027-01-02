@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="/static/line-review.css">
   <link rel="stylesheet" href="/static/preprocess.css">
   <link rel="stylesheet" href="/static/table-editor.css">
+  <script defer src="/static/draft-backups.js"></script>
   <script defer src="/static/region-ocr.js"></script>
   <script defer src="/static/proof.js"></script>
   <script defer src="/static/line-review.js"></script>
@@ -67,7 +68,24 @@
     <label class="check review"><input id="reviewed" type="checkbox" disabled>本页已校订</label>
   </header>
   <div id="error" role="alert" hidden><span></span><button class="btn" id="retry">重试</button></div>
-  <div id="notice" role="status" hidden><span></span><div class="tools"><button class="btn" id="notice-action" hidden></button><button class="btn plain" id="notice-dismiss">丢弃</button></div></div>
+  <div id="backup-warning" role="alert" hidden><span></span><button class="btn" id="backup-download">下载当前草稿</button></div>
+  <div id="notice" role="status" hidden>
+    <span></span>
+    <div class="tools">
+      <select id="notice-copies" aria-label="选择本地副本" hidden></select>
+      <button class="btn" id="notice-action" hidden>载入本地修改</button>
+      <button class="btn" id="notice-view">查看副本</button>
+      <button class="btn plain" id="notice-dismiss">丢弃此副本</button>
+    </div>
+  </div>
+  <dialog id="backup-dialog" aria-labelledby="backup-title">
+    <div class="dialog-head bar"><h2 id="backup-title">本地副本</h2><button class="btn plain" data-close>关闭</button></div>
+    <div class="dialog-content">
+      <textarea id="backup-text" aria-label="本地副本文字" readonly></textarea>
+      <p class="hint">可复制文字，或下载含选框、表格和目录的 JSON 副本。</p>
+    </div>
+    <div class="dialog-foot tools"><button class="btn primary" id="backup-export">下载副本</button></div>
+  </dialog>
   <nav id="views" aria-label="校订视图">
     <button class="btn plain" id="original" aria-pressed="false">原页</button>
     <button class="btn plain" id="editing" aria-pressed="true">校订</button>

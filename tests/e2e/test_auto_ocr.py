@@ -4,14 +4,17 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 pw = pytest.importorskip('playwright.sync_api')
-from tests.e2e.test_proof_regions import editor, center, drag
+from tests.e2e.test_proof_regions import editor, center, drag, point
 
 
-def preferences(p, seconds='0.2', enabled=True):
+def preferences(p, seconds='0.2', enabled=True, engine=None):
     p.click('#auto-ocr-settings')
     p.locator('#auto-ocr-enabled').set_checked(enabled)
     if enabled:
         p.fill('#auto-ocr-delay', seconds)
+        if engine:
+            p.locator(f'#auto-ocr-engine option[value="{engine}"]').wait_for(state='attached')
+            p.select_option('#auto-ocr-engine', engine)
     p.click('#auto-ocr-apply')
 
 
@@ -79,17 +82,24 @@ def test_latest_box_only_independent_timers_and_local_default(editor):
     p.clock.fast_forward(900)
     assert received == []
     last.click()
+    before = p.locator('.block.active textarea').input_value()
     last.press('ArrowRight')
     p.clock.fast_forward(1100)
-    pw.expect(p.locator('.recognition[data-phase=done]')).to_have_count(1)
+    reviews = p.locator('.recognition[data-phase=review]')
+    pw.expect(reviews).to_have_count(1)
     assert len(received)==1
     p.clock.fast_forward(900)
-    pw.expect(p.locator('.recognition[data-phase=done]')).to_have_count(2)
+    pw.expect(reviews).to_have_count(2)
     assert len(received)==2 and received[0]['box']!=received[1]['box']
     assert all(r['mode']=='ocr' and r['engine']=='rapidocr' and r['confirm_remote'] is False for r in received)
-    assert p.locator('.block.active textarea').input_value()=='Clean text 2'
+    active = p.locator('.block.active')
+    assert active.locator('textarea').input_value()==before
+    assert active.locator('.recognition').get_by_text('采用新文字', exact=True).is_visible()
+    assert active.locator('.recognition').get_by_text('保留原文', exact=True).is_visible()
+    active.get_by_text('采用新文字', exact=True).click()
+    assert active.locator('textarea').input_value()=='Clean text 2'
     p.keyboard.press('Control+z')
-    assert p.locator('.block.active textarea').input_value()!='Clean text 2'
+    assert active.locator('textarea').input_value()==before
 
 
 def test_manual_text_is_protected_and_saved_type_uses_real_ocr(editor):
@@ -166,12 +176,22 @@ def test_save_flushes_latest_region_and_formula_uses_its_own_model(editor):
     first = p.locator('.region.body-color').first
     x,y = center(first)
     drag(p,(x,y),(x+8,y+15))
-    assert not calls
+    original = p.locator('.block.active textarea').input_value()
+    assert original and original != 'Freshly read text' and not calls
     with p.expect_response(lambda r: r.request.method=='PUT') as saved:
         p.click('#save')
     data = saved.value.json()
-    block = next(b for b in data['blocks'] if b['text']=='Freshly read text')
-    assert len(calls)==1 and calls[0]['box']==block['box'] and not block['text_edited']
+    block = next(b for b in data['blocks'] if b['box']==calls[0]['box'])
+    assert len(calls)==1 and block['text']==original and not block.get('text_edited')
+    assert p.locator('.block.active textarea').input_value()==original
+    review = p.locator('.block.active .recognition[data-phase=review]')
+    pw.expect(review).to_contain_text('Freshly read text')
+    review.get_by_text('采用新文字', exact=True).click()
+    assert p.locator('.block.active textarea').input_value()=='Freshly read text'
+    with p.expect_response(lambda r: r.request.method=='PUT') as saved:
+        p.click('#save')
+    edited = next(b for b in saved.value.json()['blocks'] if b['box']==calls[0]['box'])
+    assert edited['text']=='Freshly read text' and edited['text_edited'] is True
     p.wait_for_selector('#state:not(.dirty)')
     preferences(p,'0.1')
     first.click()
@@ -184,6 +204,100 @@ def test_save_flushes_latest_region_and_formula_uses_its_own_model(editor):
         p.click('#save')
     suggestion=next(b['formula'] for b in res.value.json()['blocks'] if b.get('formula'))
     assert suggestion['latex']=='y=x' and suggestion['status']=='review' and suggestion['score'] is None
+
+
+def test_deepseek_candidate_requires_confirmation_and_reload_keeps_server_text(editor):
+    p = editor
+    text = '请仔细核对参考手册第782页的数据。'
+    calls = []
+    def settings(route):
+        response = route.fetch()
+        data = response.json()
+        data['ocr']['engines'] = [
+            {'id':'rapidocr', 'name':'RapidOCR', 'available':True},
+            {'id':'deepseek-ocr-2', 'name':'DeepSeek-OCR 2', 'available':True},
+        ]
+        route.fulfill(response=response, json=data)
+    def extract(route):
+        calls.append(route.request.post_data_json)
+        route.fulfill(json={'text':text.replace('782','783'), 'engine':'deepseek-ocr-2'})
+    injected = False
+    def with_number(route):
+        nonlocal injected
+        response = route.fetch()
+        data = response.json()
+        if not injected:
+            injected = True
+            next(b for b in data['blocks'] if b['kind']=='paragraph')['text'] = text
+        route.fulfill(response=response, json=data)
+    p.route('**/api/settings', settings)
+    p.route('**/extract', extract)
+    p.route('**/proof/pages/1', with_number)
+    p.reload()
+    p.wait_for_selector('#paper:not([hidden])')
+    preferences(p, '0.1', engine='deepseek-ocr-2')
+    first = p.locator('.region.body-color').first
+    first.click()
+    assert p.locator('.block.active textarea').input_value()==text
+    first.press('ArrowRight')
+    review = p.locator('.block.active .recognition[data-phase=review]')
+    pw.expect(review).to_contain_text(text.replace('782','783'))
+    assert p.locator('.block.active textarea').input_value()==text
+    assert len(calls)==1 and calls[0]['mode']=='ocr' and calls[0]['engine']=='deepseek-ocr-2'
+    assert calls[0]['confirm_remote'] is False
+    assert 'DeepSeek-OCR 2' in review.inner_text()
+    assert review.get_by_text('采用新文字', exact=True).is_visible()
+    assert review.get_by_text('保留原文', exact=True).is_visible()
+    with p.expect_response(lambda r: r.request.method=='PUT') as saved:
+        p.click('#save')
+    blocks = saved.value.json()['blocks']
+    assert all('783' not in b['text'] for b in blocks)
+    assert any(b['text']==text for b in blocks)
+    p.wait_for_selector('#state:not(.dirty)')
+    p.reload()
+    p.wait_for_selector('#paper:not([hidden])')
+    p.locator('.region.body-color').first.click()
+    assert p.locator('.block.active textarea').input_value()==text
+
+
+def test_blank_new_box_autofills_while_needs_review_and_warning_need_confirmation(editor):
+    p = editor
+    replies = [
+        {'text':'需复核文字', 'engine':'rapidocr', 'needs_review':True},
+        {'text':'含警告文字', 'engine':'rapidocr', 'warning':'请复核数字'},
+        {'text':'自动填入的新文字', 'engine':'rapidocr'},
+    ]
+    ocr_calls = []
+    def extract(route):
+        data = route.request.post_data_json
+        if data['mode']=='pdf':
+            route.fulfill(json={'text':''})
+        else:
+            ocr_calls.append(data)
+            route.fulfill(json=replies.pop(0))
+    p.route('**/extract', extract)
+    preferences(p, '0.1')
+    def draw(start, end):
+        p.select_option('#draw-kind', 'paragraph')
+        p.click('#draw')
+        drag(p, point(p, *start), point(p, *end))
+    draw((480, 80), (100, 20))
+    review = p.locator('.block.active .recognition[data-phase=review]')
+    pw.expect(review).to_contain_text('需复核文字')
+    assert p.locator('.block.active textarea').input_value()==''
+    assert review.get_by_text('采用新文字', exact=True).is_visible()
+    assert review.get_by_text('保留原文', exact=True).is_visible()
+    review.get_by_text('保留原文', exact=True).click()
+    pw.expect(p.locator('.block.active .recognition')).to_have_count(0)
+    draw((900, 80), (520, 20))
+    review = p.locator('.block.active .recognition[data-phase=review]')
+    pw.expect(review).to_contain_text('含警告文字')
+    pw.expect(review).to_contain_text('请复核数字')
+    assert p.locator('.block.active textarea').input_value()==''
+    draw((480, 980), (100, 920))
+    pw.expect(p.locator('.block.active .recognition')).to_contain_text('已更新文字')
+    pw.expect(p.locator('.block.active textarea')).to_have_value('自动填入的新文字')
+    assert len(ocr_calls)==3 and all(c['mode']=='ocr' and c['engine']=='rapidocr' for c in ocr_calls)
 
 
 def test_skip_pending_ocr_inside_export_dialog(editor):

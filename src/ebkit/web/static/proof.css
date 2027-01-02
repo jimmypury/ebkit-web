@@ -265,13 +265,16 @@ dialog { width: min(680px, 94%); }
 #confirm { width: min(420px, 92%); padding: 24px; }
 #reason { margin: 10px 0 22px; color: var(--muted); overflow-wrap: anywhere; }
 
-#notice {
+#notice, #backup-warning {
   display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 10px;
   padding: 6px var(--edge); background: #fff7eb; color: var(--orange); font-size: 14px;
 }
 #notice > span { overflow-wrap: anywhere; max-height: 12dvh; overflow: auto; }
 #notice .tools { flex-wrap: wrap; justify-content: center; }
-#notice .btn { min-height: 30px; padding: 4px 9px; }
+#notice .btn, #backup-warning .btn { min-height: 30px; padding: 4px 9px; }
+#notice-copies { max-width: min(85vw, 290px); }
+#backup-warning { background: #ffefe7; color: var(--red); }
+#backup-text { display: block; width: 100%; height: min(48dvh, 420px); padding: 12px; font: inherit; border: 1px solid var(--line); border-radius: 8px; }
 .commands .btn.compact { padding-inline: 9px; font-size: 13px; }
 footer { flex-wrap: wrap; row-gap: 2px; }
 footer .autosave { gap: 5px; font-size: 12px; }
